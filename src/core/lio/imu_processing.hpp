@@ -265,7 +265,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     kf_state.Predict(dt, Q_, gyro, acc);
 
     imu_state = kf_state.GetX();
-    last_imu_ = meas.imu_.back();
+    last_imu_ = v_imu.back();
     last_lidar_end_time_ = pcl_end_time;
 
     /*** sort point clouds by offset time ***/
@@ -327,7 +327,7 @@ inline void ImuProcess::Process(const MeasureGroup &meas, ESKF &kf_state, CloudP
 
         imu_need_init_ = true;
 
-    last_imu_ = v_imu.back();
+        last_imu_ = meas.imu_.back();
 
         auto imu_state = kf_state.GetX();
         if (init_iter_num_ > max_init_count_) {
