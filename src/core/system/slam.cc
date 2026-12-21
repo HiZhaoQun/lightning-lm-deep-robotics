@@ -39,6 +39,10 @@ bool SlamSystem::Init(const std::string& yaml_path) {
     options_.with_2dvisualization_ = yaml["system"]["with_2dui"].as<bool>();
     options_.with_gridmap_ = yaml["system"]["with_g2p5"].as<bool>();
     options_.step_on_kf_ = yaml["system"]["step_on_kf"].as<bool>();
+    if (yaml["fasterlio"]["lidar_type"].as<int>() == 3) {
+        FrameResequenceOptions split_options;
+        frame_resequencer_.Configure(split_options);
+    }
 
     if (options_.with_loop_closing_) {
         LOG(INFO) << "slam with loop closing";
@@ -283,6 +287,12 @@ void SlamSystem::ProcessIMU(const lightning::IMUPtr& imu) {
     }
     ++imu_messages_;
     if (!options_.online_mode_) console::ReceivedImu();
+    if (frame_resequencer_.Enabled()) {
+        // B1: hold the raw IMU together with LiDAR so both streams share the
+        // same 300 ms lookahead delay and keep their original relative timing.
+        frame_resequencer_.IngestIMU(imu);
+        return;
+    }
     lio_->ProcessIMU(imu);
     if (options_.online_mode_) ProcessBufferedLidar(true);
 }
@@ -291,8 +301,37 @@ void SlamSystem::ProcessLidar(const sensor_msgs::msg::PointCloud2::SharedPtr& cl
     if (!running_) return;
     ++lidar_messages_;
     if (!options_.online_mode_) console::ReceivedLidar();
-    lio_->ProcessPointCloud2(cloud);
-    ProcessBufferedLidar();
+    if (!frame_resequencer_.Enabled()) {
+        lio_->ProcessPointCloud2(cloud);
+        ProcessBufferedLidar();
+        return;
+    }
+
+    const auto sub_frames = frame_resequencer_.IngestLidar(cloud);
+    if (sub_frames.empty()) {
+        return;
+    }
+    for (const auto& imu : frame_resequencer_.TakeBufferedIMU()) {
+        lio_->ProcessIMU(imu);
+    }
+    for (const auto& sub : sub_frames) {
+        lio_->ProcessPointCloud2(sub);
+        ProcessBufferedLidar();
+    }
+}
+
+void SlamSystem::FlushLidarFrames() {
+    if (!running_ || !frame_resequencer_.Enabled()) {
+        return;
+    }
+    const auto sub_frames = frame_resequencer_.Flush();
+    for (const auto& imu : frame_resequencer_.TakeBufferedIMU()) {
+        lio_->ProcessIMU(imu);
+    }
+    for (const auto& sub : sub_frames) {
+        lio_->ProcessPointCloud2(sub);
+        ProcessBufferedLidar();
+    }
 }
 
 void SlamSystem::ProcessLidar(const livox_ros_driver2::msg::CustomMsg::SharedPtr& cloud) {
