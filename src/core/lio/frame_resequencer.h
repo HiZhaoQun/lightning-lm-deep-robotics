@@ -11,32 +11,38 @@
 namespace lightning {
 
 struct FrameResequenceOptions {
-    double window_ms = 100.0;                 // nominal rotation period of each LiDAR group
-    double lookahead_ms = 300.0;              // hold until data frontier is 300 ms past buffer start
+    double window_ms = 100.0;                 // nominal rotation period, only used to split a same-group multi-rotation segment
+    double lookahead_ms = 300.0;              // hold until data frontier is 300 ms past chunk end
     int min_points = 1000;                    // safety minimum for an emitted frame
     bool require_both_ring_groups = false;    // optionally drop frames that only contain one LiDAR group
-    int ring_group_split = 96;                // M20 merged clouds: low 0..95 / high 96..191
+    int ring_group_split = 96;                // M20 merged clouds: front 0..95 / rear 96..191
     int min_rings_each_group = 84;            // tolerance for missing returns
 };
 
 /**
- * Convert merged dual-LiDAR PointCloud2 messages into time-aligned frames.
+ * B1: split every raw message into actual ring-group chunks, then merge
+ * overlapping chunks; no shared 100 ms grid and no anchor+k*100 frames.
  *
- * IMPORTANT: rings 0..95 and rings 96..191 are two independent 10 Hz LiDAR
- * streams with different fields of view and (for M20 field/M20dataset) a 3.2 ms
- * phase offset. A shared 100 ms time grid cuts the late group in the middle of
- * its rotation, mixing a 3.2 ms tail of the previous rotation into the current
- * frame. Instead this class:
- *   1. splits points into the two ring-group streams;
- *   2. forms each stream's own 100 ms frames anchored at that stream's own
- *      first full rotation (no shared global grid, no hard cut at a global t0);
- *   3. merges frames from the two streams that overlap in time, keeping a lone
- *      frame when no partner overlaps (startup partial frame).
+ * Ring 0..95 and rings 96..191 are two independent 10 Hz RoboSense Airy
+ * streams (front / rear, different fields of view). A raw message can contain
+ * one front chunk and one rear chunk at different actual times (e.g. a 200 ms
+ * frame: 0..103.1 ms + 103.1..200.3 ms), or several rotations of one group.
  *
- * LiDAR and IMU are buffered together and released together after the fixed
- * lookahead so both streams keep their original relative timing and timestamps.
- * This is a pure topic-layer converter; the downstream LIO keeps its existing
- * one-message-one-frame synchronization.
+ * Per message:
+ *   - split points by ring group into front/rear;
+ *   - within a group, a normal ~100 ms segment is ONE chunk with its actual
+ *     [first point time, last point time]; only a same-group segment spanning
+ *     more than one rotation (e.g. 200 ms rear) is split at ~period boundaries;
+ *   - append chunks to pending, sort by actual chunk begin;
+ *   - merge chunks whose time intervals overlap significantly (>=30% of the
+ *     shorter chunk) into one frame [min begin, max end]; chunks that merely
+ *     touch / do not overlap stay separate frames.
+ *
+ * Example: raw frame 0..200.3 -> chunks A 0..103.1 and B 103.1..200.3; next raw
+ * frame 104..205 does NOT overlap A, but overlaps B (104..200.3), so B is merged
+ * with the next chunk into frame 103.1..205; A stays a separate frame.
+ *
+ * LiDAR and IMU are buffered together and released after the 300 ms lookahead.
  */
 class FrameResequencer {
    public:
@@ -46,50 +52,39 @@ class FrameResequencer {
     bool Enabled() const { return enabled_; }
     void Reset();
 
-    /// Buffer one raw IMU sample; it is released later with the corresponding frames.
     void IngestIMU(const IMUPtr& imu);
-    /// Take all buffered IMU samples in their original order.
     std::vector<IMUPtr> TakeBufferedIMU();
 
-    /// Convert one raw merged PointCloud2 message into zero or more aligned frames.
     std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> IngestLidar(
         const sensor_msgs::msg::PointCloud2::SharedPtr& msg);
 
-    /// End of stream: emit all remaining group frames and merge them.
     std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> Flush();
 
    private:
     struct TimedPoint {
-        double t_abs = 0.0;  // absolute seconds
+        double t_abs = 0.0;
         uint16_t ring = 0;
-        std::string bytes;   // original point_step bytes
+        std::string bytes;
     };
 
-    struct GroupFrame {
-        double begin = 0.0;
-        double end = 0.0;
-        int group = 0;  // 0 = low rings 0..95, 1 = high rings 96..191
+    struct Chunk {
+        double begin = 0.0;  // actual first point time
+        double end = 0.0;    // actual last point time
+        int group = 0;       // 0 = front 0..95, 1 = rear 96..191
         std::vector<TimedPoint> points;
     };
 
     static int FindFieldOffset(const sensor_msgs::msg::PointCloud2& msg, const std::string& name);
     static void SetHeaderStamp(sensor_msgs::msg::PointCloud2& msg, double stamp);
-    static bool PointTimeLess(const TimedPoint& point, double t) { return point.t_abs < t; }
 
     sensor_msgs::msg::PointCloud2::SharedPtr BuildOutput(const std::vector<TimedPoint>& points,
                                                         double frame_begin, double frame_end);
-    void BuildReadyFrames(double build_cut);
-    void PairAndEmit(double emit_cut, std::vector<sensor_msgs::msg::PointCloud2::SharedPtr>& out, bool flush);
+    void DrainReady(double ready_cut, std::vector<sensor_msgs::msg::PointCloud2::SharedPtr>& out, bool flush);
 
     FrameResequenceOptions options_;
     bool enabled_ = false;
 
-    // Per-ring-group streams. Group 0 = low (0..95), group 1 = high (96..191).
-    std::vector<TimedPoint> group_points_[2];
-    double anchor_[2] = {-1.0, -1.0};   // first full-rotation start of each group
-    size_t next_frame_[2] = {0, 0};     // next frame index for anchor + k*period
-    std::deque<GroupFrame> ready_[2];
-
+    std::vector<Chunk> pending_;
     std::deque<IMUPtr> imu_buffer_;
 
     sensor_msgs::msg::PointCloud2::SharedPtr ref_msg_;
