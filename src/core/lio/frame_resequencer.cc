@@ -355,10 +355,12 @@ std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> FrameResequencer::IngestLi
         if (msg_points[g].empty()) {
             continue;
         }
-        // Use the first full-length group segment in the stream as that group's
-        // own frame anchor. Startup partial segments (e.g. stairs low 108.9..200)
-        // must not anchor the grid a few ms late.
-        if (anchor_[g] < 0.0 && (group_max[g] - group_min[g]) >= 0.95 * period) {
+        // Use the first reasonably full group segment as that group's own frame
+        // anchor. The rear lidar's visible sector covers about 89 ms of its
+        // 100 ms rotation (LibraryF), so requiring a 95 ms span delays the rear
+        // anchor to the first 200 ms packet and drops ~2.6 s of rear points.
+        // 60% of the period still rejects tiny startup fragments.
+        if (anchor_[g] < 0.0 && (group_max[g] - group_min[g]) >= 0.60 * period) {
             anchor_[g] = group_min[g];
             LOG(INFO) << "FrameResequencer: group " << g << " anchor=" << std::fixed << std::setprecision(4)
                       << anchor_[g] << " (first full segment span=" << (group_max[g] - group_min[g]) * 1000.0
