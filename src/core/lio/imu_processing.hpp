@@ -105,6 +105,7 @@ inline void ImuProcess::Reset() {
     imu_pose_.clear();
     last_imu_.reset(new lightning::IMU());
     cur_pcl_un_.reset(new PointCloudType());
+    filter_.Reset();
 }
 
 inline void ImuProcess::SetExtrinsic(const Vec3d &transl, const Mat3d &rot) {
@@ -174,9 +175,16 @@ inline void ImuProcess::IMUInit(const MeasureGroup &meas, ESKF &kf_state, int &N
 }
 
 inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, CloudPtr &pcl_out) {
-    /*** add the imu_ of the last frame-tail to the of current frame-head ***/
-    auto v_imu = meas.imu_;
-    v_imu.push_front(last_imu_);
+    /*** add the imu_ of the last frame-tail to the front of current frame-head ***/
+    std::deque<lightning::IMUPtr> v_imu;
+    v_imu.push_back(last_imu_);
+    for (const auto &imu : meas.imu_) {
+        if (use_imu_filter_) {
+            v_imu.push_back(std::make_shared<lightning::IMU>(filter_.Filter(*imu)));
+        } else {
+            v_imu.push_back(imu);
+        }
+    }
     const double &imu_end_time = v_imu.back()->timestamp;
 
     const double &pcl_beg_time = meas.lidar_begin_time_;
@@ -194,13 +202,6 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     double dt = 0;
     Vec3d acc = Vec3d::Zero();
     Vec3d gyro = Vec3d::Zero();
-
-    if (use_imu_filter_) {
-        for (auto &imu : v_imu) {
-            auto imu_f = filter_.Filter(*imu);
-            *imu = imu_f;
-        }
-    }
 
     for (auto it_imu = v_imu.begin(); it_imu < (v_imu.end() - 1); it_imu++) {
         auto &&head = *(it_imu);
@@ -294,7 +295,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
              * Note: Compensation direction is INVERSE of Frame's moving direction
              * So if we want to compensate a point at timestamp-i to the frame-e
              * p_compensate = R_imu_e ^ T * (R_i * P_i + T_ei) where T_ei is represented in global frame */
-            Mat3d R_i(R_imu * math::exp(angvel_avr, dt).matrix());
+            Mat3d R_i(R_imu * SO3::exp(angvel_avr * dt).matrix());
 
             Vec3d P_i(it_pcl->x, it_pcl->y, it_pcl->z);
             Vec3d T_ei(pos_imu + vel_imu * dt + 0.5 * acc_imu * dt * dt - imu_state.pos_);
@@ -326,7 +327,7 @@ inline void ImuProcess::Process(const MeasureGroup &meas, ESKF &kf_state, CloudP
 
         imu_need_init_ = true;
 
-        last_imu_ = meas.imu_.back();
+    last_imu_ = v_imu.back();
 
         auto imu_state = kf_state.GetX();
         if (init_iter_num_ > max_init_count_) {
