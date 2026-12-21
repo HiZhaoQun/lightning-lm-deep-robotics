@@ -287,12 +287,7 @@ void SlamSystem::ProcessIMU(const lightning::IMUPtr& imu) {
     }
     ++imu_messages_;
     if (!options_.online_mode_) console::ReceivedImu();
-    if (frame_resequencer_.Enabled()) {
-        // B1: hold the raw IMU together with LiDAR so both streams share the
-        // same 300 ms lookahead delay and keep their original relative timing.
-        frame_resequencer_.IngestIMU(imu);
-        return;
-    }
+    // Diagnostic variant: feed IMU immediately; only LiDAR is delayed by B1.
     lio_->ProcessIMU(imu);
     if (options_.online_mode_) ProcessBufferedLidar(true);
 }
