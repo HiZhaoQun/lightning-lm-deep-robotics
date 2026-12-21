@@ -25,22 +25,27 @@ void FrameResequencer::Configure(const FrameResequenceOptions& options) {
     }
     enabled_ = true;
     Reset();
-    LOG(INFO) << "FrameResequencer enabled: window=" << options_.window_ms
-              << " ms, lookahead=" << options_.lookahead_ms
-              << " ms, min_points=" << options_.min_points
+    LOG(INFO) << "FrameResequencer enabled (per-ring-group): window=" << options_.window_ms
+              << " ms, lookahead=" << options_.lookahead_ms << " ms, min_points=" << options_.min_points
               << ", require_both_ring_groups=" << (options_.require_both_ring_groups ? "true" : "false")
               << ", ring_split=" << options_.ring_group_split;
 }
 
 void FrameResequencer::Reset() {
-    points_.clear();
+    for (int g = 0; g < 2; ++g) {
+        group_points_[g].clear();
+        anchor_[g] = -1.0;
+        next_frame_[g] = 0;
+        ready_[g].clear();
+    }
     imu_buffer_.clear();
     ref_msg_.reset();
+    last_t_latest_ = 0.0;
     last_emitted_begin_ = -1.0;
     emitted_frames_ = 0;
     emitted_points_ = 0;
-    dropped_windows_ = 0;
-    incomplete_ring_windows_ = 0;
+    dropped_frames_ = 0;
+    lone_group_frames_ = 0;
 }
 
 int FrameResequencer::FindFieldOffset(const sensor_msgs::msg::PointCloud2& msg, const std::string& name) {
@@ -84,83 +89,203 @@ std::vector<IMUPtr> FrameResequencer::TakeBufferedIMU() {
     return out;
 }
 
-sensor_msgs::msg::PointCloud2::SharedPtr FrameResequencer::BuildWindow(
-    const sensor_msgs::msg::PointCloud2::SharedPtr& ref, size_t begin_index, size_t end_index,
-    double window_begin, double window_end) {
-    (void)window_end;
-    if (!ref || begin_index >= end_index || end_index > points_.size()) {
-        return nullptr;
-    }
-    const size_t count = end_index - begin_index;
-    if (count < static_cast<size_t>(std::max(0, options_.min_points))) {
-        dropped_windows_++;
-        if (emitted_frames_ < 8) {
-            LOG(WARNING) << "FrameResequencer: drop sparse window at " << std::fixed << std::setprecision(4)
-                         << window_begin << " pts=" << count;
-        }
+sensor_msgs::msg::PointCloud2::SharedPtr FrameResequencer::BuildOutput(const std::vector<TimedPoint>& points,
+                                                                      double frame_begin, double frame_end) {
+    if (!ref_msg_ || points.empty() || points.size() < static_cast<size_t>(std::max(0, options_.min_points))) {
+        dropped_frames_++;
         return nullptr;
     }
 
     std::set<int> low_rings;
     std::set<int> high_rings;
-    for (size_t i = begin_index; i < end_index; ++i) {
-        const int ring = points_[i].ring;
-        if (ring < options_.ring_group_split) {
-            low_rings.insert(ring);
+    for (const auto& p : points) {
+        if (p.ring < options_.ring_group_split) {
+            low_rings.insert(p.ring);
         } else {
-            high_rings.insert(ring);
+            high_rings.insert(p.ring);
         }
     }
     const bool both_groups = !low_rings.empty() && !high_rings.empty();
     if (!both_groups) {
-        incomplete_ring_windows_++;
-        if (!options_.require_both_ring_groups && emitted_frames_ < 8) {
-            LOG(WARNING) << "FrameResequencer: window at " << std::fixed << std::setprecision(4) << window_begin
-                         << " has only one ring group (low=" << low_rings.size() << ", high=" << high_rings.size()
-                         << "); emitting because require_both_ring_groups=false";
-        }
+        lone_group_frames_++;
     }
     if (options_.require_both_ring_groups &&
         (static_cast<int>(low_rings.size()) < options_.min_rings_each_group ||
          static_cast<int>(high_rings.size()) < options_.min_rings_each_group)) {
-        dropped_windows_++;
-        if (emitted_frames_ < 20 || dropped_windows_ % 100 == 0) {
-            LOG(WARNING) << "FrameResequencer: drop incomplete ring window at " << std::fixed << std::setprecision(4)
-                         << window_begin << " pts=" << count << " rings low=" << low_rings.size()
-                         << " high=" << high_rings.size();
+        dropped_frames_++;
+        if (emitted_frames_ < 8 || dropped_frames_ % 100 == 0) {
+            LOG(WARNING) << "FrameResequencer: drop single/incomplete group frame at " << std::fixed
+                         << std::setprecision(4) << frame_begin << " pts=" << points.size()
+                         << " rings low=" << low_rings.size() << " high=" << high_rings.size();
         }
         return nullptr;
     }
 
     auto out = std::make_shared<sensor_msgs::msg::PointCloud2>();
-    out->header.frame_id = ref->header.frame_id;
-    SetHeaderStamp(*out, window_begin);
+    out->header.frame_id = ref_msg_->header.frame_id;
+    SetHeaderStamp(*out, frame_begin);
     out->height = 1;
-    out->width = static_cast<uint32_t>(count);
-    out->fields = ref->fields;
-    out->is_bigendian = ref->is_bigendian;
-    out->point_step = ref->point_step;
-    out->row_step = static_cast<uint32_t>(count * ref->point_step);
-    out->is_dense = ref->is_dense;
-    out->data.resize(count * ref->point_step);
-    for (size_t i = 0; i < count; ++i) {
-        std::memcpy(out->data.data() + i * ref->point_step, points_[begin_index + i].bytes.data(), ref->point_step);
+    out->width = static_cast<uint32_t>(points.size());
+    out->fields = ref_msg_->fields;
+    out->is_bigendian = ref_msg_->is_bigendian;
+    out->point_step = ref_msg_->point_step;
+    out->row_step = static_cast<uint32_t>(points.size() * ref_msg_->point_step);
+    out->is_dense = ref_msg_->is_dense;
+    out->data.resize(points.size() * ref_msg_->point_step);
+    for (size_t i = 0; i < points.size(); ++i) {
+        std::memcpy(out->data.data() + i * ref_msg_->point_step, points[i].bytes.data(), ref_msg_->point_step);
     }
 
-    if (last_emitted_begin_ >= 0.0 && window_begin <= last_emitted_begin_ + 1e-9) {
-        LOG(ERROR) << "FrameResequencer: non-monotonic window begin " << std::fixed << std::setprecision(6)
-                   << window_begin << " <= previous " << last_emitted_begin_;
+    if (last_emitted_begin_ >= 0.0 && frame_begin <= last_emitted_begin_ + 1e-9) {
+        LOG(ERROR) << "FrameResequencer: non-monotonic frame begin " << std::fixed << std::setprecision(6)
+                   << frame_begin << " <= previous " << last_emitted_begin_;
     }
-    last_emitted_begin_ = window_begin;
+    last_emitted_begin_ = frame_begin;
     emitted_frames_++;
-    emitted_points_ += count;
+    emitted_points_ += points.size();
     if (emitted_frames_ <= 8 || emitted_frames_ % 100 == 0) {
         LOG(INFO) << "FrameResequencer: emit #" << emitted_frames_ << " [" << std::fixed << std::setprecision(4)
-                  << window_begin << "," << window_end << ") pts=" << count
-                  << " rings low=" << low_rings.size() << " high=" << high_rings.size()
-                  << " remaining=" << (points_.size() - end_index);
+                  << frame_begin << "," << frame_end << ") pts=" << points.size()
+                  << " rings low=" << low_rings.size() << " high=" << high_rings.size();
     }
     return out;
+}
+
+void FrameResequencer::BuildReadyFrames(double build_cut) {
+    const double period = options_.window_ms * 1e-3;
+    for (int g = 0; g < 2; ++g) {
+        if (anchor_[g] < 0.0) {
+            continue;
+        }
+        while (true) {
+            const double begin = anchor_[g] + static_cast<double>(next_frame_[g]) * period;
+            const double end = begin + period;
+            if (end > build_cut + 1e-9) {
+                break;
+            }
+            auto& pts = group_points_[g];
+            auto it_end = std::lower_bound(pts.begin(), pts.end(), end,
+                                           [](const TimedPoint& p, double t) { return p.t_abs < t; });
+            if (it_end == pts.begin()) {
+                // No points up to this window end (possibly a skipped scan or
+                // a partial first scan before the anchor). Advance the grid.
+                next_frame_[g]++;
+                continue;
+            }
+            GroupFrame frame;
+            frame.begin = begin;
+            frame.end = end;
+            frame.group = g;
+            frame.points.assign(pts.begin(), it_end);
+            pts.erase(pts.begin(), it_end);
+            ready_[g].push_back(std::move(frame));
+            next_frame_[g]++;
+        }
+    }
+}
+
+void FrameResequencer::PairAndEmit(double emit_cut, std::vector<sensor_msgs::msg::PointCloud2::SharedPtr>& out,
+                                   bool flush) {
+    const double period = options_.window_ms * 1e-3;
+    auto can_emit = [&](double end) { return flush || end <= emit_cut + 1e-9; };
+
+    while (true) {
+        const bool has_low = !ready_[0].empty();
+        const bool has_high = !ready_[1].empty();
+        if (has_low && has_high) {
+            GroupFrame& L = ready_[0].front();
+            GroupFrame& H = ready_[1].front();
+            const double overlap = std::min(L.end, H.end) - std::max(L.begin, H.begin);
+            const double min_dur = std::min(L.end - L.begin, H.end - H.begin);
+            if (overlap >= 0.5 * min_dur) {
+                const double begin = std::min(L.begin, H.begin);
+                const double end = std::max(L.end, H.end);
+                if (!can_emit(end)) {
+                    break;
+                }
+                std::vector<TimedPoint> pts;
+                pts.reserve(L.points.size() + H.points.size());
+                pts.insert(pts.end(), L.points.begin(), L.points.end());
+                pts.insert(pts.end(), H.points.begin(), H.points.end());
+                std::sort(pts.begin(), pts.end(),
+                          [](const TimedPoint& a, const TimedPoint& b) { return a.t_abs < b.t_abs; });
+                auto msg = BuildOutput(pts, begin, end);
+                if (msg) {
+                    out.push_back(msg);
+                }
+                ready_[0].pop_front();
+                ready_[1].pop_front();
+                continue;
+            }
+            if (H.end <= L.begin + 1e-6) {
+                if (!can_emit(H.end)) {
+                    break;
+                }
+                auto msg = BuildOutput(H.points, H.begin, H.end);
+                if (msg) out.push_back(msg);
+                ready_[1].pop_front();
+                continue;
+            }
+            if (L.end <= H.begin + 1e-6) {
+                if (!can_emit(L.end)) {
+                    break;
+                }
+                auto msg = BuildOutput(L.points, L.begin, L.end);
+                if (msg) out.push_back(msg);
+                ready_[0].pop_front();
+                continue;
+            }
+            // Partial overlap below the pairing threshold: keep the earlier frame alone.
+            if (H.begin <= L.begin) {
+                if (!can_emit(H.end)) {
+                    break;
+                }
+                auto msg = BuildOutput(H.points, H.begin, H.end);
+                if (msg) out.push_back(msg);
+                ready_[1].pop_front();
+            } else {
+                if (!can_emit(L.end)) {
+                    break;
+                }
+                auto msg = BuildOutput(L.points, L.begin, L.end);
+                if (msg) out.push_back(msg);
+                ready_[0].pop_front();
+            }
+            continue;
+        }
+
+        if (has_low) {
+            GroupFrame& L = ready_[0].front();
+            const double next_other_begin =
+                (anchor_[1] >= 0.0) ? anchor_[1] + static_cast<double>(next_frame_[1]) * period : 1e100;
+            if (!flush && !(L.end <= next_other_begin + 1e-6)) {
+                break;
+            }
+            if (!can_emit(L.end)) {
+                break;
+            }
+            auto msg = BuildOutput(L.points, L.begin, L.end);
+            if (msg) out.push_back(msg);
+            ready_[0].pop_front();
+            continue;
+        }
+        if (has_high) {
+            GroupFrame& H = ready_[1].front();
+            const double next_other_begin =
+                (anchor_[0] >= 0.0) ? anchor_[0] + static_cast<double>(next_frame_[0]) * period : 1e100;
+            if (!flush && !(H.end <= next_other_begin + 1e-6)) {
+                break;
+            }
+            if (!can_emit(H.end)) {
+                break;
+            }
+            auto msg = BuildOutput(H.points, H.begin, H.end);
+            if (msg) out.push_back(msg);
+            ready_[1].pop_front();
+            continue;
+        }
+        break;
+    }
 }
 
 std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> FrameResequencer::IngestLidar(
@@ -195,8 +320,10 @@ std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> FrameResequencer::IngestLi
         return out;
     }
 
-    points_.reserve(points_.size() + npts);
-    size_t appended = 0;
+    std::vector<TimedPoint> msg_points[2];
+    double group_min[2] = {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
+    double group_max[2] = {-std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
+    double t_latest_msg = -std::numeric_limits<double>::infinity();
     for (size_t i = 0; i < npts; ++i) {
         const uint8_t* ptr = raw + i * ps;
         double t = 0.0;
@@ -208,79 +335,85 @@ std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> FrameResequencer::IngestLi
         if (ring_off >= 0) {
             std::memcpy(&ring, ptr + ring_off, sizeof(uint16_t));
         }
+        const int g = (static_cast<int>(ring) < options_.ring_group_split) ? 0 : 1;
         TimedPoint point;
         point.t_abs = t;
         point.ring = ring;
         point.bytes.assign(reinterpret_cast<const char*>(ptr), ps);
-        points_.push_back(std::move(point));
-        appended++;
+        msg_points[g].push_back(std::move(point));
+        group_min[g] = std::min(group_min[g], t);
+        group_max[g] = std::max(group_max[g], t);
+        t_latest_msg = std::max(t_latest_msg, t);
     }
-    if (appended == 0) {
+    if (!std::isfinite(t_latest_msg)) {
         return out;
     }
+    last_t_latest_ = std::max(last_t_latest_, t_latest_msg);
 
-    std::sort(points_.begin(), points_.end(),
-              [](const TimedPoint& a, const TimedPoint& b) { return a.t_abs < b.t_abs; });
-
-    const double window_s = options_.window_ms * 1e-3;
-    const double lookahead_s = options_.lookahead_ms * 1e-3;
-
-    while (points_.size() >= 2) {
-        const double t0 = points_.front().t_abs;
-        if (points_.back().t_abs - t0 + 1e-9 < lookahead_s) {
-            break;
+    const double period = options_.window_ms * 1e-3;
+    for (int g = 0; g < 2; ++g) {
+        if (msg_points[g].empty()) {
+            continue;
         }
-        const double cut1 = t0 + window_s;
-        const double cut2 = t0 + 2.0 * window_s;
-
-        auto it1 = std::lower_bound(points_.begin(), points_.end(), cut1,
-                                    [](const TimedPoint& p, double t) { return p.t_abs < t; });
-        auto it2 = std::lower_bound(points_.begin(), points_.end(), cut2,
-                                    [](const TimedPoint& p, double t) { return p.t_abs < t; });
-        const size_t end1 = static_cast<size_t>(it1 - points_.begin());
-        const size_t end2 = static_cast<size_t>(it2 - points_.begin());
-        if (end2 == 0) {
-            break;
+        // Use the first full-length group segment in the stream as that group's
+        // own frame anchor. Startup partial segments (e.g. stairs low 108.9..200)
+        // must not anchor the grid a few ms late.
+        if (anchor_[g] < 0.0 && (group_max[g] - group_min[g]) >= 0.95 * period) {
+            anchor_[g] = group_min[g];
+            LOG(INFO) << "FrameResequencer: group " << g << " anchor=" << std::fixed << std::setprecision(4)
+                      << anchor_[g] << " (first full segment span=" << (group_max[g] - group_min[g]) * 1000.0
+                      << " ms)";
         }
-
-        auto frame_a = BuildWindow(msg, 0, end1, t0, cut1);
-        if (frame_a) {
-            out.push_back(frame_a);
-        }
-        auto frame_b = BuildWindow(msg, end1, end2, cut1, cut2);
-        if (frame_b) {
-            out.push_back(frame_b);
-        }
-        points_.erase(points_.begin(), points_.begin() + static_cast<std::ptrdiff_t>(end2));
+        auto& dst = group_points_[g];
+        dst.insert(dst.end(), std::make_move_iterator(msg_points[g].begin()),
+                   std::make_move_iterator(msg_points[g].end()));
+        std::sort(dst.begin(), dst.end(),
+                  [](const TimedPoint& a, const TimedPoint& b) { return a.t_abs < b.t_abs; });
     }
+
+    const double lookahead_s = options_.lookahead_ms * 1e-3;
+    const double build_cut = last_t_latest_ - (lookahead_s - period);
+    BuildReadyFrames(build_cut);
+    PairAndEmit(last_t_latest_ - lookahead_s, out, false);
     return out;
 }
 
 std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> FrameResequencer::Flush() {
     std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> out;
-    if (!enabled_ || points_.empty() || !ref_msg_) {
+    if (!enabled_ || !ref_msg_) {
         return out;
     }
-    std::sort(points_.begin(), points_.end(),
-              [](const TimedPoint& a, const TimedPoint& b) { return a.t_abs < b.t_abs; });
-    const double window_s = options_.window_ms * 1e-3;
-    while (!points_.empty()) {
-        const double begin = points_.front().t_abs;
-        const double end = begin + window_s;
-        auto it = std::lower_bound(points_.begin(), points_.end(), end,
-                                   [](const TimedPoint& p, double t) { return p.t_abs < t; });
-        const size_t count = static_cast<size_t>(it - points_.begin());
-        if (count == 0) {
-            break;
+    const double period = options_.window_ms * 1e-3;
+    for (int g = 0; g < 2; ++g) {
+        if (group_points_[g].empty()) {
+            continue;
         }
-        auto frame = BuildWindow(ref_msg_, 0, count, begin, end);
-        if (frame) {
-            out.push_back(frame);
+        if (anchor_[g] < 0.0) {
+            anchor_[g] = group_points_[g].front().t_abs;
         }
-        points_.erase(points_.begin(), points_.begin() + static_cast<std::ptrdiff_t>(count));
+        while (!group_points_[g].empty()) {
+            const double begin = anchor_[g] + static_cast<double>(next_frame_[g]) * period;
+            const double end = begin + period;
+            auto& pts = group_points_[g];
+            auto it_end = std::lower_bound(pts.begin(), pts.end(), end,
+                                           [](const TimedPoint& p, double t) { return p.t_abs < t; });
+            if (it_end == pts.begin()) {
+                next_frame_[g]++;
+                continue;
+            }
+            GroupFrame frame;
+            frame.begin = begin;
+            frame.end = end;
+            frame.group = g;
+            frame.points.assign(pts.begin(), it_end);
+            pts.erase(pts.begin(), it_end);
+            ready_[g].push_back(std::move(frame));
+            next_frame_[g]++;
+        }
     }
+    PairAndEmit(1e100, out, true);
     LOG(INFO) << "FrameResequencer flush: frames=" << emitted_frames_ << " points=" << emitted_points_
-              << " dropped_windows=" << dropped_windows_ << " incomplete_ring_windows=" << incomplete_ring_windows_;
+              << " dropped_frames=" << dropped_frames_ << " lone_group_frames=" << lone_group_frames_;
     return out;
 }
 
