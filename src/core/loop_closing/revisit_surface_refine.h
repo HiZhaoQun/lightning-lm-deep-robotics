@@ -1,4 +1,4 @@
-﻿// Revisit surface refinement: a local point-to-plane refinement around already
+// Revisit surface refinement: a local point-to-plane refinement around already
 // verified revisits.  This is a clean-room implementation for this project; the
 // high-level ideas (surface constraints after loop verification, weak vertical
 // gauge, multi-pass support) are discussed in the project's design notes and
@@ -234,6 +234,14 @@ inline Summary RefineSurfaces(const std::vector<Keyframe::Ptr>& frames,
     for (auto& [j, items] : by_query) {
         std::sort(items.begin(), items.end());
         for (const auto& [d2, i] : items) ordered.emplace_back(i, j);
+    }
+    // Ground-aided odometry: consecutive keyframe ground patches are also a
+    // direct z/roll/pitch observation. They add vertical information around
+    // the whole route, not only at revisit endpoints.
+    if (cfg.ground_only) {
+        for (int i = 1; i < static_cast<int>(frames.size()); ++i) {
+            ordered.emplace_back(i - 1, i);
+        }
     }
 
     std::map<int, std::unique_ptr<SurfaceSet>> cache;
