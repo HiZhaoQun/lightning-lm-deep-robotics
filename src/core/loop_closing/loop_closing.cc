@@ -3,7 +3,7 @@
 //
 
 #include "core/loop_closing/loop_closing.h"
-#include "core/loop_closing/revisit_refine.h"
+#include "core/loop_closing/revisit_surface_refine.h"
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -461,8 +461,8 @@ void LoopClosing::Finalize() {
         finalized_geometry_keyframes_ = all_keyframes_.size();
         return;
     }
-    revisit_refine::Params params;
-    const auto result = revisit_refine::Refine(all_keyframes_, edge_loops_, info_motion_, info_loops_, params);
+    revisit_surface::Settings settings;
+    const auto result = revisit_surface::RefineSurfaces(all_keyframes_, edge_loops_, info_motion_, info_loops_, settings);
     if (result.changed) {
         for (size_t i = 0; i < kf_vert_.size() && i < all_keyframes_.size(); ++i) {
             kf_vert_[i]->SetEstimate(all_keyframes_[i]->GetOptPose());
