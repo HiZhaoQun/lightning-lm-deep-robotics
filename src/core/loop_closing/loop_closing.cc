@@ -1,8 +1,9 @@
-//
+﻿//
 // Created by xiang on 25-4-21.
 //
 
 #include "core/loop_closing/loop_closing.h"
+#include <fstream>
 #include <chrono>
 #include "common/keyframe.h"
 #include "common/loop_candidate.h"
@@ -102,6 +103,22 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
 
 void LoopClosing::DetectLoopCandidates() {
     candidates_.clear();
+    if (const char* forced_file = std::getenv("LIGHTNING_FORCE_LOOPS")) {
+        std::ifstream fin(forced_file);
+        int a = -1, b = -1;
+        while (fin >> a >> b) {
+            if (b == static_cast<int>(cur_kf_->GetID()) && a >= 0 && a < static_cast<int>(all_keyframes_.size())) {
+                LoopCandidate c(static_cast<uint64_t>(a), cur_kf_->GetID());
+                c.Tij_ = all_keyframes_[a]->GetLIOPose().inverse() * cur_kf_->GetLIOPose();
+                candidates_.emplace_back(c);
+            }
+        }
+        if (!candidates_.empty()) {
+            LOG(INFO) << "forced loops for query " << cur_kf_->GetID() << ": " << candidates_.size();
+            last_attempt_kf_ = cur_kf_;
+            return;
+        }
+    }
 
     auto& kfs_mapping = all_keyframes_;
     Keyframe::Ptr check_first = nullptr;
