@@ -138,8 +138,13 @@ void LoopClosing::DetectLoopCandidates() {
         if (t2d < range_th) {
             LoopCandidate c(kf->GetID(), cur_kf_->GetID());
             // Candidate initial guess comes from the current optimized graph,
-            // not from the drifted raw odometry frame.
-            c.Tij_ = kf->GetOptPose().inverse() * cur_kf_->GetOptPose();
+            // not from the drifted raw odometry frame. Legacy ablation flag
+            // keeps the old frame for diagnostics only.
+            if (std::getenv("LIGHTNING_LEGACY_LOOP_FRAME")) {
+                c.Tij_ = kf->GetLIOPose().inverse() * cur_kf_->GetLIOPose();
+            } else {
+                c.Tij_ = kf->GetOptPose().inverse() * cur_kf_->GetOptPose();
+            }
 
             candidates_.emplace_back(c);
             check_first = kf;
@@ -180,6 +185,53 @@ void LoopClosing::ComputeLoopCandidates() {
 
 void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     LOG(INFO) << "aligning " << c.idx1_ << " with " << c.idx2_;
+    if (std::getenv("LIGHTNING_LEGACY_LOOP_FRAME")) {
+        const int submap_idx_range = 40;
+        auto kf1 = all_keyframes_.at(c.idx1_), kf2 = all_keyframes_.at(c.idx2_);
+        auto build_submap = [this](int given_id, bool build_in_world) -> CloudPtr {
+            CloudPtr submap(new PointCloudType);
+            for (int idx = -submap_idx_range; idx < submap_idx_range; idx += 4) {
+                int id = idx + given_id;
+                if (id < 0 || id >= all_keyframes_.size()) continue;
+                auto kf = all_keyframes_[id];
+                CloudPtr cloud = kf->GetCloud();
+                if (cloud->empty()) continue;
+                SE3 Twb = kf->GetLIOPose();
+                if (!build_in_world) Twb = all_keyframes_.at(given_id)->GetLIOPose().inverse() * Twb;
+                CloudPtr cloud_trans(new PointCloudType);
+                pcl::transformPointCloud(*cloud, *cloud_trans, Twb.matrix());
+                *submap += *cloud_trans;
+            }
+            return submap;
+        };
+        auto submap_kf1 = build_submap(kf1->GetID(), true);
+        CloudPtr submap_kf2 = kf2->GetCloud();
+        if (submap_kf1->empty() || submap_kf2->empty()) {
+            c.ndt_score_ = 0;
+            return;
+        }
+        Mat4f Tw2 = kf2->GetLIOPose().matrix().cast<float>();
+        CloudPtr output(new PointCloudType);
+        for (auto& r : std::vector<double>{10.0, 5.0, 2.0, 1.0}) {
+            pcl::NormalDistributionsTransform<PointType, PointType> ndt;
+            ndt.setTransformationEpsilon(0.05);
+            ndt.setStepSize(0.7);
+            ndt.setMaximumIterations(40);
+            ndt.setResolution(r);
+            auto rough_map1 = VoxelGrid(submap_kf1, r * 0.1);
+            auto rough_map2 = VoxelGrid(submap_kf2, r * 0.1);
+            ndt.setInputTarget(rough_map1);
+            ndt.setInputSource(rough_map2);
+            ndt.align(*output, Tw2);
+            Tw2 = ndt.getFinalTransformation();
+            c.ndt_score_ = ndt.getTransformationProbability();
+        }
+        Mat4d T = Tw2.cast<double>();
+        Quatd q(T.block<3, 3>(0, 0));
+        q.normalize();
+        c.Tij_ = kf1->GetLIOPose().inverse() * SE3(q, Vec3d(T.block<3, 1>(0, 3)));
+        return;
+    }
     constexpr int kHistoricalRadius = 40;
     auto kf1 = all_keyframes_.at(c.idx1_), kf2 = all_keyframes_.at(c.idx2_);
     c.ndt_score_ = 0.0;
