@@ -324,6 +324,46 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         T_i1_l2 = result;
     }
 
+    // Ground-based loop z correction. Vertical walls nearly determine XY/yaw
+    // but not z/roll-pitch; compare the lowest dense surface in each XY cell
+    // between the anchor submap and the aligned query, and correct the loop
+    // measurement's z before it enters the graph. XY/yaw are left untouched.
+    if (target && source && target->size() > 100 && source->size() > 100) {
+        CloudPtr source_i1(new PointCloudType);
+        pcl::transformPointCloud(*source, *source_i1, T_i1_l2);
+        const auto cellKey = [](const PointType& p) {
+            return std::make_pair(static_cast<int>(std::floor(p.x / 1.0f)),
+                                  static_cast<int>(std::floor(p.y / 1.0f)));
+        };
+        std::map<std::pair<int, int>, float> tgt_low, src_low;
+        for (const auto& p : *target) {
+            if (!std::isfinite(p.z) || p.z < -2.8f || p.z > -0.65f) continue;
+            auto it = tgt_low.find(cellKey(p));
+            if (it == tgt_low.end() || p.z < it->second) tgt_low[cellKey(p)] = p.z;
+        }
+        for (const auto& p : *source_i1) {
+            if (!std::isfinite(p.z) || p.z < -2.8f || p.z > -0.65f) continue;
+            auto it = src_low.find(cellKey(p));
+            if (it == src_low.end() || p.z < it->second) src_low[cellKey(p)] = p.z;
+        }
+        std::vector<float> dzs;
+        for (const auto& [key, zt] : tgt_low) {
+            auto it = src_low.find(key);
+            if (it == src_low.end()) continue;
+            const float dz = zt - it->second;
+            if (std::isfinite(dz) && std::abs(dz) < 1.5f) dzs.push_back(dz);
+        }
+        if (dzs.size() >= 30) {
+            std::sort(dzs.begin(), dzs.end());
+            const float dz = dzs[dzs.size() / 2];
+            LOG(INFO) << "loop ground-z " << c.idx1_ << "->" << c.idx2_ << " cells=" << dzs.size()
+                      << " dz=" << dz;
+            if (std::abs(dz) > 0.01f) {
+                T_i1_l2(2, 3) += dz;
+            }
+        }
+    }
+
     const Mat4d result = T_i1_l2.cast<double>();
     Quatd q(result.block<3, 3>(0, 0));
     q.normalize();
