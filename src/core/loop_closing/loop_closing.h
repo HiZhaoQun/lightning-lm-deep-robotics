@@ -54,6 +54,9 @@ class LoopClosing {
     /// 向回环中添加一个关键帧
     void AddKF(Keyframe::Ptr kf);
     void WaitUntilIdle() { kf_thread_.WaitUntilIdle(); }
+    // Final phase: refine revisits with supported point-to-plane constraints
+    // before the native map/index is exported. Idempotent for repeated saves.
+    void Finalize();
 
     /// 如果检测到新地回环并发生了优化，则调用回调
     using LoopClosedCallback = std::function<void()>;
@@ -92,6 +95,7 @@ class LoopClosing {
     std::vector<std::shared_ptr<miao::VertexSE3>> kf_vert_;
     std::vector<std::shared_ptr<miao::EdgeSE3>> edge_loops_;
 
+    size_t finalized_geometry_keyframes_ = 0;
     LoopClosedCallback loop_cb_;
 };
 

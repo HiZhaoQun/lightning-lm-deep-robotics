@@ -3,7 +3,9 @@
 //
 
 #include "core/loop_closing/loop_closing.h"
+#include "core/loop_closing/revisit_refine.h"
 #include <chrono>
+#include <cmath>
 #include "common/keyframe.h"
 #include "common/loop_candidate.h"
 #include "utils/pointcloud_utils.h"
@@ -31,6 +33,9 @@ void LoopClosing::Init(const std::string yaml_path) {
     miao::OptimizerConfig config(miao::AlgorithmType::LEVENBERG_MARQUARDT,
                                  miao::LinearSolverType::LINEAR_SOLVER_SPARSE_EIGEN, false);
     config.incremental_mode_ = true;
+    // Deterministic accumulation order for the online graph; pose estimates
+    // should not depend on the worker scheduling of the graph solve.
+    config.parallel_ = false;
     optimizer_ = miao::SetupOptimizer<6, 3>(config);
 
     info_motion_.setIdentity();
@@ -131,7 +136,9 @@ void LoopClosing::DetectLoopCandidates() {
 
         if (t2d < range_th) {
             LoopCandidate c(kf->GetID(), cur_kf_->GetID());
-            c.Tij_ = kf->GetLIOPose().inverse() * cur_kf_->GetLIOPose();
+            // Candidate initial guess comes from the current optimized graph,
+            // not from the drifted raw odometry frame.
+            c.Tij_ = kf->GetOptPose().inverse() * cur_kf_->GetOptPose();
 
             candidates_.emplace_back(c);
             check_first = kf;
@@ -172,87 +179,83 @@ void LoopClosing::ComputeLoopCandidates() {
 
 void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     LOG(INFO) << "aligning " << c.idx1_ << " with " << c.idx2_;
-    const int submap_idx_range = 40;
+    constexpr int kHistoricalRadius = 40;
     auto kf1 = all_keyframes_.at(c.idx1_), kf2 = all_keyframes_.at(c.idx2_);
+    c.ndt_score_ = 0.0;
+    if (c.idx1_ == c.idx2_ || c.idx2_ - c.idx1_ < options_.closest_id_th_) return;
 
-    auto build_submap = [this](int given_id, bool build_in_world) -> CloudPtr {
-        CloudPtr submap(new PointCloudType);
-        for (int idx = -submap_idx_range; idx < submap_idx_range; idx += 4) {
-            int id = idx + given_id;
-            if (id < 0 || id >= all_keyframes_.size()) {
-                continue;
-            }
-
-            auto kf = all_keyframes_[id];
-            CloudPtr cloud = kf->GetCloud();
-
-            // RemoveGround(cloud, 0.1);
-
-            if (cloud->empty()) {
-                continue;
-            }
-
-            // 转到世界系下
-            SE3 Twb = kf->GetLIOPose();
-
-            if (!build_in_world) {
-                Twb = all_keyframes_.at(given_id)->GetLIOPose().inverse() * Twb;
-            }
-
-            CloudPtr cloud_trans(new PointCloudType);
-            pcl::transformPointCloud(*cloud, *cloud_trans, Twb.matrix());
-
-            *submap += *cloud_trans;
+    // The keyframe cloud is in LiDAR axes; graph vertices are IMU/body poses.
+    // Register everything in the historical anchor kf1's body frame.
+    const SE3 T_w_i1 = kf1->GetOptPose();
+    const SE3 T_i1_w = T_w_i1.inverse();
+    const auto state2 = kf2->GetState();
+    const SE3 T_i2_l2(state2.offset_R_lidar_, state2.offset_t_lidar_);
+    CloudPtr target(new PointCloudType);
+    for (int offset = -kHistoricalRadius; offset < kHistoricalRadius; offset += 4) {
+        const int id = static_cast<int>(c.idx1_) + offset;
+        if (id < 0 || id >= static_cast<int>(all_keyframes_.size())) continue;
+        // Never let the target contain the query or the near-current path.
+        if (id >= static_cast<int>(c.idx2_) ||
+            static_cast<int>(c.idx2_) - id < options_.closest_id_th_) {
+            continue;
         }
-        return submap;
-    };
-
-    auto submap_kf1 = build_submap(kf1->GetID(), true);
-
-    CloudPtr submap_kf2 = kf2->GetCloud();
-
-    if (submap_kf1->empty() || submap_kf2->empty()) {
-        c.ndt_score_ = 0;
-        return;
+        const auto& kf = all_keyframes_[id];
+        const auto cloud = kf->GetCloud();
+        if (!cloud || cloud->empty()) continue;
+        const auto state = kf->GetState();
+        const SE3 T_i_l(state.offset_R_lidar_, state.offset_t_lidar_);
+        const SE3 T_i1_l = T_i1_w * kf->GetOptPose() * T_i_l;
+        CloudPtr transformed(new PointCloudType);
+        pcl::transformPointCloud(*cloud, *transformed, T_i1_l.matrix());
+        *target += *transformed;
     }
+    const auto source = kf2->GetCloud();
+    if (target->empty() || !source || source->empty()) return;
 
-    Mat4f Tw2 = kf2->GetLIOPose().matrix().cast<float>();
+    Mat4f T_i1_l2 = (T_i1_w * kf2->GetOptPose() * T_i2_l2).matrix().cast<float>();
+    const auto valid_rigid = [](const Mat4f& T) {
+        if (!T.allFinite()) return false;
+        const Mat3f R = T.block<3, 3>(0, 0);
+        return (T.row(3) - Eigen::RowVector4f(0, 0, 0, 1)).norm() < 1e-4f &&
+               (R.transpose() * R - Mat3f::Identity()).norm() < 1e-3f &&
+               std::abs(R.determinant() - 1.0f) < 1e-3f;
+    };
+    if (!valid_rigid(T_i1_l2)) return;
 
-    /// 不同分辨率下的匹配
     CloudPtr output(new PointCloudType);
-    std::vector<double> res{10.0, 5.0, 2.0, 1.0};
-
-    CloudPtr rough_map1, rough_map2;
-
-    for (auto& r : res) {
+    double score = 0.0;
+    // Own coarse-to-fine schedule; each level must remain a valid rigid
+    // transform and converge before the next finer level is attempted.
+    for (double resolution : {8.0, 4.0, 2.0, 1.0}) {
+        auto rough_target = VoxelGrid(target, resolution * 0.1);
+        auto rough_source = VoxelGrid(source, resolution * 0.1);
+        if (rough_target->size() < 8 || rough_source->size() < 8) return;
         pcl::NormalDistributionsTransform<PointType, PointType> ndt;
         ndt.setTransformationEpsilon(0.05);
         ndt.setStepSize(0.7);
         ndt.setMaximumIterations(40);
-
-        ndt.setResolution(r);
-        rough_map1 = VoxelGrid(submap_kf1, r * 0.1);
-        rough_map2 = VoxelGrid(submap_kf2, r * 0.1);
-        ndt.setInputTarget(rough_map1);
-        ndt.setInputSource(rough_map2);
-
-        ndt.align(*output, Tw2);
-        Tw2 = ndt.getFinalTransformation();
-
-        c.ndt_score_ = ndt.getTransformationProbability();
+        ndt.setResolution(resolution);
+        ndt.setInputTarget(rough_target);
+        ndt.setInputSource(rough_source);
+        ndt.align(*output, T_i1_l2);
+        const Mat4f result = ndt.getFinalTransformation();
+        score = ndt.getTransformationProbability();
+        if (!ndt.hasConverged() || !valid_rigid(result) || !std::isfinite(score)) {
+            LOG(INFO) << "loop registration rejected at resolution " << resolution
+                      << ", converged=" << ndt.hasConverged() << ", score=" << score;
+            c.ndt_score_ = 0.0;
+            return;
+        }
+        T_i1_l2 = result;
     }
 
-    Mat4d T = Tw2.cast<double>();
-    Quatd q(T.block<3, 3>(0, 0));
+    const Mat4d result = T_i1_l2.cast<double>();
+    Quatd q(result.block<3, 3>(0, 0));
     q.normalize();
-    Vec3d t = T.block<3, 1>(0, 3);
-
-    c.Tij_ = kf1->GetLIOPose().inverse() * SE3(q, t);
-
-    // pcl::io::savePCDFileBinaryCompressed(
-    //     "./data/lc_" + std::to_string(c.idx1_) + "_" + std::to_string(c.idx2_) + "_out.pcd", *output);
-    // pcl::io::savePCDFileBinaryCompressed(
-    //     "./data/lc_" + std::to_string(c.idx1_) + "_" + std::to_string(c.idx2_) + "_tgt.pcd", *rough_map1);
+    // NDT estimates historical-IMU <- current-LiDAR. The graph stores
+    // IMU->IMU relative constraints, so remove the source LiDAR->IMU offset.
+    c.Tij_ = SE3(q, Vec3d(result.block<3, 1>(0, 3))) * T_i2_l2.inverse();
+    c.ndt_score_ = score;
 }
 
 void LoopClosing::PoseOptimization() {
@@ -375,6 +378,27 @@ void LoopClosing::PoseOptimization() {
 
     // LOG(INFO) << "lc: cur kf " << cur_kf_->GetID() << ", opt: " << cur_kf_->GetOptPose().translation().transpose()
     //           << ", lio: " << cur_kf_->GetLIOPose().translation().transpose();
+}
+
+void LoopClosing::Finalize() {
+    WaitUntilIdle();
+    if (options_.with_height_ || all_keyframes_.empty() ||
+        finalized_geometry_keyframes_ == all_keyframes_.size()) {
+        return;
+    }
+    revisit_refine::Params params;
+    const auto result = revisit_refine::Refine(all_keyframes_, edge_loops_, info_motion_, info_loops_, params);
+    if (result.changed) {
+        for (size_t i = 0; i < kf_vert_.size() && i < all_keyframes_.size(); ++i) {
+            kf_vert_[i]->SetEstimate(all_keyframes_[i]->GetOptPose());
+        }
+        if (loop_cb_) loop_cb_();
+    }
+    LOG(INFO) << "loop finalize geometry: rounds=" << result.rounds << " pairs=" << result.pairs
+              << " factors=" << result.factors << " changed=" << (result.changed ? "true" : "false")
+              << " keyframes=" << all_keyframes_.size();
+    // Repeated saves without new data must not apply the same pass twice.
+    finalized_geometry_keyframes_ = all_keyframes_.size();
 }
 
 }  // namespace lightning

@@ -213,6 +213,9 @@ bool SlamSystem::SaveMap(const std::string& path) {
     }
 
     // auto global_map_no_loop = lio_->GetGlobalMap(true);
+    // Phase-3 backend: refine the already accepted revisits with local
+    // point-to-plane support before exporting the native map and index.
+    if (lc_) lc_->Finalize();
     auto global_map = lio_->GetGlobalMap(!options_.with_loop_closing_);
     if (!global_map || global_map->empty()) return false;
     // auto global_map_raw = lio_->GetGlobalMap(!options_.with_loop_closing_, false, 0.1);
