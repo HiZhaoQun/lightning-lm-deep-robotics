@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <map>
 #include "common/keyframe.h"
 #include "common/loop_candidate.h"
 #include "utils/pointcloud_utils.h"
@@ -174,6 +175,22 @@ void LoopClosing::ComputeLoopCandidates() {
         if (lc.ndt_score_ > options_.ndt_score_th_) {
             succ_candidates.emplace_back(lc);
         }
+    }
+    // Phase-2 consistency: a revisit must be supported by at least two
+    // independent historical anchors for the same query keyframe. A lone
+    // high NDT score can still be a repetitive-wall false match.
+    if (!std::getenv("LIGHTNING_LEGACY_LOOP_FRAME") && !std::getenv("LIGHTNING_ALLOW_SINGLE_LOOP")) {
+        std::map<int, int> per_query;
+        for (const auto& lc : succ_candidates) ++per_query[lc.idx2_];
+        std::vector<LoopCandidate> corroborated;
+        for (const auto& lc : succ_candidates) {
+            if (per_query[lc.idx2_] >= 2) {
+                corroborated.emplace_back(lc);
+            } else {
+                LOG(INFO) << "Revisit rejected: no corroborating anchor for query " << lc.idx2_;
+            }
+        }
+        succ_candidates.swap(corroborated);
     }
 
     if (options_.verbose_) {
