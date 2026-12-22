@@ -399,6 +399,7 @@ void LoopClosing::PoseOptimization() {
     }
 
     /// 回环的约束
+    const size_t old_loop_edges = edge_loops_.size();
     for (auto& c : candidates_) {
         auto e = std::make_shared<miao::EdgeSE3>();
         e->SetVertex(0, optimizer_->GetVertex(c.idx1_));
@@ -430,6 +431,27 @@ void LoopClosing::PoseOptimization() {
     before_solve.reserve(kf_vert_.size());
     for (const auto& vertex : kf_vert_) before_solve.push_back(vertex->Estimate());
     optimizer_->Optimize(20);
+    if (std::getenv("LIGHTNING_SEAM_CHECK") && edge_loops_.size() > old_loop_edges) {
+        double max_dt = 0.0, max_dr = 0.0;
+        std::vector<SE3> delta;
+        delta.reserve(kf_vert_.size());
+        for (size_t i = 0; i < kf_vert_.size(); ++i) {
+            delta.push_back(before_solve[i].inverse() * kf_vert_[i]->Estimate());
+        }
+        for (size_t i = 1; i < delta.size(); ++i) {
+            const SE3 d = delta[i - 1].inverse() * delta[i];
+            max_dt = std::max(max_dt, d.translation().norm());
+            max_dr = std::max(max_dr, d.so3().log().norm() * 180.0 / M_PI);
+        }
+        LOG(INFO) << "seam check: max adjacent correction jump dt=" << max_dt << " dr=" << max_dr;
+        if (max_dt > 0.35 || max_dr > 2.0) {
+            LOG(INFO) << "seam check rejected " << (edge_loops_.size() - old_loop_edges) << " new loop edges";
+            for (size_t i = old_loop_edges; i < edge_loops_.size(); ++i) edge_loops_[i]->SetLevel(1);
+            for (size_t i = 0; i < kf_vert_.size(); ++i) kf_vert_[i]->SetEstimate(before_solve[i]);
+            optimizer_->InitializeOptimization();
+            optimizer_->Optimize(20);
+        }
+    }
     /// remove outliers
     int cnt_outliers = 0;
     bool rejected = false;
@@ -487,6 +509,54 @@ void LoopClosing::PoseOptimization() {
 
 void LoopClosing::Finalize() {
     WaitUntilIdle();
+    if (std::getenv("LIGHTNING_FULL_FINAL_BA") && all_keyframes_.size() > 1) {
+        miao::OptimizerConfig cfg(miao::AlgorithmType::LEVENBERG_MARQUARDT,
+                                  miao::LinearSolverType::LINEAR_SOLVER_SPARSE_EIGEN, false);
+        cfg.incremental_mode_ = false;
+        cfg.parallel_ = false;
+        auto opt = miao::SetupOptimizer<6, 3>(cfg);
+        std::vector<std::shared_ptr<miao::VertexSE3>> verts;
+        for (size_t i = 0; i < all_keyframes_.size(); ++i) {
+            auto v = std::make_shared<miao::VertexSE3>();
+            v->SetId(static_cast<int>(i));
+            v->SetEstimate(all_keyframes_[i]->GetLIOPose());
+            if (i == 0) v->SetFixed(true);
+            opt->AddVertex(v);
+            verts.push_back(v);
+        }
+        for (size_t j = 1; j < all_keyframes_.size(); ++j) {
+            auto e = std::make_shared<miao::EdgeSE3>();
+            e->SetVertex(0, verts[j - 1]);
+            e->SetVertex(1, verts[j]);
+            e->SetMeasurement(all_keyframes_[j - 1]->GetLIOPose().inverse() * all_keyframes_[j]->GetLIOPose());
+            e->SetInformation(info_motion_);
+            opt->AddEdge(e);
+        }
+        for (const auto& le : edge_loops_) {
+            if (!le || le->Level() != 0) continue;
+            const int a = static_cast<int>(le->GetVertex(0)->GetId());
+            const int b = static_cast<int>(le->GetVertex(1)->GetId());
+            if (a < 0 || b < 0 || a >= static_cast<int>(verts.size()) || b >= static_cast<int>(verts.size())) continue;
+            auto e = std::make_shared<miao::EdgeSE3>();
+            e->SetVertex(0, verts[a]);
+            e->SetVertex(1, verts[b]);
+            e->SetMeasurement(le->GetMeasurement());
+            e->SetInformation(info_loops_);
+            auto rk = std::make_shared<miao::RobustKernelHuber>();
+            rk->SetDelta(options_.rk_loop_th_);
+            e->SetRobustKernel(rk);
+            opt->AddEdge(e);
+        }
+        opt->InitializeOptimization();
+        opt->Optimize(30);
+        for (size_t i = 0; i < all_keyframes_.size(); ++i) {
+            all_keyframes_[i]->SetOptPose(verts[i]->Estimate());
+        }
+        for (size_t i = 0; i < kf_vert_.size() && i < all_keyframes_.size(); ++i) {
+            kf_vert_[i]->SetEstimate(all_keyframes_[i]->GetOptPose());
+        }
+        LOG(INFO) << "full final BA re-solve complete: " << all_keyframes_.size() << " vertices";
+    }
     if (options_.with_height_ || all_keyframes_.empty() ||
         finalized_geometry_keyframes_ == all_keyframes_.size()) {
         return;
