@@ -444,7 +444,7 @@ void LoopClosing::PoseOptimization() {
             max_dr = std::max(max_dr, d.so3().log().norm() * 180.0 / M_PI);
         }
         LOG(INFO) << "seam check: max adjacent correction jump dt=" << max_dt << " dr=" << max_dr;
-        if (max_dt > 0.35 || max_dr > 2.0) {
+        if (max_dt > 1.0 || max_dr > 5.0) {
             LOG(INFO) << "seam check rejected " << (edge_loops_.size() - old_loop_edges) << " new loop edges";
             for (size_t i = old_loop_edges; i < edge_loops_.size(); ++i) edge_loops_[i]->SetLevel(1);
             for (size_t i = 0; i < kf_vert_.size(); ++i) kf_vert_[i]->SetEstimate(before_solve[i]);
@@ -519,7 +519,7 @@ void LoopClosing::Finalize() {
         for (size_t i = 0; i < all_keyframes_.size(); ++i) {
             auto v = std::make_shared<miao::VertexSE3>();
             v->SetId(static_cast<int>(i));
-            v->SetEstimate(all_keyframes_[i]->GetLIOPose());
+            v->SetEstimate(all_keyframes_[i]->GetOptPose());
             if (i == 0) v->SetFixed(true);
             opt->AddVertex(v);
             verts.push_back(v);
