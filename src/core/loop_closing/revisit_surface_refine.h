@@ -1,4 +1,4 @@
-// Revisit surface refinement: a local point-to-plane refinement around already
+﻿// Revisit surface refinement: a local point-to-plane refinement around already
 // verified revisits.  This is a clean-room implementation for this project; the
 // high-level ideas (surface constraints after loop verification, weak vertical
 // gauge, multi-pass support) are discussed in the project's design notes and
@@ -41,6 +41,13 @@ struct Settings {
     double prior_z_information = 0.05;
     double prior_rp_sigma_deg = 1.20;
     double prior_yaw_sigma_deg = 0.25;
+    // Ground-plane BA: use only road/floor patches and keep the normal full
+    // 6-DoF odometry/loop information (no weakened z/roll/pitch, no weak-z prior).
+    bool ground_only = false;
+    bool full_6dof = false;
+    double ground_z_min = -2.8;
+    double ground_z_max = -0.65;
+    double ground_min_abs_nz = 0.85;
 };
 
 struct Summary {
@@ -107,7 +114,7 @@ class GaugePriorFactor : public miao::BaseUnaryEdge<6, SE3, miao::VertexSE3> {
     }
 };
 
-inline std::unique_ptr<SurfaceSet> BuildSurfaces(const Keyframe::Ptr& frame, double leaf) {
+inline std::unique_ptr<SurfaceSet> BuildSurfaces(const Keyframe::Ptr& frame, double leaf, const Settings& cfg) {
     auto set = std::make_unique<SurfaceSet>();
     if (!frame || !frame->GetCloud() || frame->GetCloud()->empty()) return set;
     const auto state = frame->GetState();
@@ -154,8 +161,13 @@ inline std::unique_ptr<SurfaceSet> BuildSurfaces(const Keyframe::Ptr& frame, dou
         Eigen::SelfAdjointEigenSolver<Mat3d> es(cov);
         const Vec3d ev = es.eigenvalues();
         if (ev[1] < 0.02 || ev[0] > 0.025 * ev.sum() || ev[0] > 0.025 * 0.025) continue;
+        const Vec3d n = es.eigenvectors().col(0);
+        if (cfg.ground_only && (std::abs(n.z()) < cfg.ground_min_abs_nz ||
+                                c.z() < cfg.ground_z_min || c.z() > cfg.ground_z_max)) {
+            continue;
+        }
         set->valid[i] = true;
-        set->normals[i] = es.eigenvectors().col(0);
+        set->normals[i] = n;
         set->centers[i] = c;
     }
     return set;
@@ -227,7 +239,7 @@ inline Summary RefineSurfaces(const std::vector<Keyframe::Ptr>& frames,
     std::map<int, std::unique_ptr<SurfaceSet>> cache;
     for (const auto& [i, j] : ordered) {
         for (int k : {i, j}) {
-            if (!cache.count(k)) cache[k] = BuildSurfaces(frames[k], cfg.voxel_leaf);
+            if (!cache.count(k)) cache[k] = BuildSurfaces(frames[k], cfg.voxel_leaf, cfg);
         }
     }
 
@@ -235,26 +247,26 @@ inline Summary RefineSurfaces(const std::vector<Keyframe::Ptr>& frames,
     for (size_t i = 0; i < frames.size(); ++i) initial[i] = frames[i]->GetOptPose();
 
     Mat6d odom_info = motion_information;
-    const double z_info = 1.0 / (cfg.odom_z_sigma * cfg.odom_z_sigma);
-    const double rp_cap = 4.0 / std::pow(cfg.odom_rp_sigma_deg * M_PI / 180.0, 2);
-    odom_info(2, 2) = std::min(odom_info(2, 2), z_info);
-    odom_info(3, 3) = std::min(odom_info(3, 3), rp_cap);
-    odom_info(4, 4) = std::min(odom_info(4, 4), rp_cap);
-
     Mat6d loop_info = loop_information;
-    loop_info(2, 2) *= 0.05;
-    loop_info(3, 3) *= 0.05;
-    loop_info(4, 4) *= 0.05;
-
     Mat6d prior_info = Mat6d::Zero();
-    prior_info(0, 0) = 1.0 / (cfg.prior_xy_sigma * cfg.prior_xy_sigma);
-    prior_info(1, 1) = prior_info(0, 0);
-    prior_info(2, 2) = cfg.prior_z_information;
-    const double rp_prior = 1.0 / std::pow(cfg.prior_rp_sigma_deg * M_PI / 180.0, 2);
-    const double yaw_prior = 1.0 / std::pow(cfg.prior_yaw_sigma_deg * M_PI / 180.0, 2);
-    prior_info(3, 3) = rp_prior;
-    prior_info(4, 4) = rp_prior;
-    prior_info(5, 5) = yaw_prior;
+    if (!cfg.full_6dof) {
+        const double z_info = 1.0 / (cfg.odom_z_sigma * cfg.odom_z_sigma);
+        const double rp_cap = 4.0 / std::pow(cfg.odom_rp_sigma_deg * M_PI / 180.0, 2);
+        odom_info(2, 2) = std::min(odom_info(2, 2), z_info);
+        odom_info(3, 3) = std::min(odom_info(3, 3), rp_cap);
+        odom_info(4, 4) = std::min(odom_info(4, 4), rp_cap);
+        loop_info(2, 2) *= 0.05;
+        loop_info(3, 3) *= 0.05;
+        loop_info(4, 4) *= 0.05;
+        prior_info(0, 0) = 1.0 / (cfg.prior_xy_sigma * cfg.prior_xy_sigma);
+        prior_info(1, 1) = prior_info(0, 0);
+        prior_info(2, 2) = cfg.prior_z_information;
+        const double rp_prior = 1.0 / std::pow(cfg.prior_rp_sigma_deg * M_PI / 180.0, 2);
+        const double yaw_prior = 1.0 / std::pow(cfg.prior_yaw_sigma_deg * M_PI / 180.0, 2);
+        prior_info(3, 3) = rp_prior;
+        prior_info(4, 4) = rp_prior;
+        prior_info(5, 5) = yaw_prior;
+    }
 
     static const double round_dist[3] = {0.90, 0.50, 0.28};
     for (int round = 0; round < 3; ++round) {
@@ -272,7 +284,7 @@ inline Summary RefineSurfaces(const std::vector<Keyframe::Ptr>& frames,
             if (i == 0) v->SetFixed(true);
             opt->AddVertex(v);
             verts.push_back(v);
-            if (i > 0) {
+            if (i > 0 && !cfg.full_6dof) {
                 auto pe = std::make_shared<GaugePriorFactor>();
                 pe->SetVertex(0, v);
                 pe->SetMeasurement(initial[i]);
@@ -367,7 +379,7 @@ inline Summary RefineSurfaces(const std::vector<Keyframe::Ptr>& frames,
             max_dt = std::max(max_dt, d.translation().norm());
             max_dr_deg = std::max(max_dr_deg, d.so3().log().norm() * 180.0 / M_PI);
         }
-        LOG(INFO) << "revisit_surface round=" << round << " pairs=" << pair_cnt << " factors=" << factors.size()
+        LOG(INFO) << (cfg.ground_only ? "ground_surface_ba round=" : "revisit_surface round=") << round << " pairs=" << pair_cnt << " factors=" << factors.size()
                   << " cost=" << before_cost << "->" << after_cost << " max_dt=" << max_dt
                   << " max_dr_deg=" << max_dr_deg;
         if (!finite || !std::isfinite(after_cost) || before_cost <= 0.0 || after_cost > before_cost ||
