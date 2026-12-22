@@ -39,7 +39,7 @@ class LoopClosing {
         double loop_trans_noise_ = 0.2;               // 位移权重
         double loop_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
 
-        double rk_loop_th_ = 5.2 / 5;  // 回环的RK阈值
+        double rk_loop_th_ = 4.5;  // Huber delta
 
         bool with_height_ = true;
         bool optimize_on_every_keyframe_ = true;

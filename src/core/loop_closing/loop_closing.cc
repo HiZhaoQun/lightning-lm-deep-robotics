@@ -17,6 +17,7 @@
 
 #include "core/opti_algo/algo_select.h"
 #include "core/robust_kernel/cauchy.h"
+#include "core/robust_kernel/huber.h"
 #include "core/types/edge_se3.h"
 #include "core/types/edge_se3_height_prior.h"
 #include "core/types/vertex_se3.h"
@@ -40,15 +41,18 @@ void LoopClosing::Init(const std::string yaml_path) {
     config.parallel_ = false;
     optimizer_ = miao::SetupOptimizer<6, 3>(config);
 
-    info_motion_.setIdentity();
-    info_motion_.block<3, 3>(0, 0) =
-        Mat3d::Identity() * 1.0 / (options_.motion_trans_noise_ * options_.motion_trans_noise_);
-    info_motion_.block<3, 3>(3, 3) =
-        Mat3d::Identity() * 1.0 / (options_.motion_rot_noise_ * options_.motion_rot_noise_);
-
-    info_loops_.setIdentity();
-    info_loops_.block<3, 3>(0, 0) = Mat3d::Identity() * 1.0 / (options_.loop_trans_noise_ * options_.loop_trans_noise_);
-    info_loops_.block<3, 3>(3, 3) = Mat3d::Identity() * 1.0 / (options_.loop_rot_noise_ * options_.loop_rot_noise_);
+    // Anisotropic 6-DoF information: gravity/IMU makes roll/pitch and Z more
+    // trustworthy than yaw/XY, and loop rotation is not isotropic either.
+    constexpr double kDeg = M_PI / 180.0;
+    info_motion_.setZero();
+    info_motion_(0, 0) = info_motion_(1, 1) = 1.0 / (0.08 * 0.08);
+    info_motion_(2, 2) = 1.0 / (0.15 * 0.15);
+    info_motion_(3, 3) = info_motion_(4, 4) = 1.0 / std::pow(0.20 * kDeg, 2);
+    info_motion_(5, 5) = 1.0 / std::pow(0.75 * kDeg, 2);
+    info_loops_.setZero();
+    info_loops_(0, 0) = info_loops_(1, 1) = info_loops_(2, 2) = 1.0 / (0.15 * 0.15);
+    info_loops_(3, 3) = info_loops_(4, 4) = 1.0 / std::pow(0.80 * kDeg, 2);
+    info_loops_(5, 5) = 1.0 / std::pow(1.50 * kDeg, 2);
 
     if (!yaml_path.empty()) {
         YAML_IO yaml(yaml_path);
@@ -370,7 +374,7 @@ void LoopClosing::PoseOptimization() {
     /// 上一个关键帧的运动约束
     /// TODO 3D激光最好是跟前面多个帧都有关联
 
-    for (int i = 1; i < 3; i++) {
+    for (int i = 1; i < 2; i++) {
         int id = cur_kf_->GetID() - i;
         if (id >= 0) {
             auto last_kf = all_keyframes_[id];
@@ -402,7 +406,7 @@ void LoopClosing::PoseOptimization() {
         e->SetMeasurement(c.Tij_);
         e->SetInformation(info_loops_);
 
-        auto rk = std::make_shared<miao::RobustKernelCauchy>();
+        auto rk = std::make_shared<miao::RobustKernelHuber>();
         rk->SetDelta(options_.rk_loop_th_);
         e->SetRobustKernel(rk);
 
