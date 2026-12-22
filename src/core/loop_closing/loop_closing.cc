@@ -487,6 +487,53 @@ void LoopClosing::PoseOptimization() {
 
 void LoopClosing::Finalize() {
     WaitUntilIdle();
+    if (std::getenv("LIGHTNING_SMOOTH_CORRECTION") && all_keyframes_.size() > 4) {
+        const size_t n = all_keyframes_.size();
+        std::vector<SE3> lio(n), opt(n), delta(n);
+        std::vector<double> weight(n, 1.0);
+        for (size_t i = 0; i < n; ++i) {
+            lio[i] = all_keyframes_[i]->GetLIOPose();
+            opt[i] = all_keyframes_[i]->GetOptPose();
+            delta[i] = lio[i].inverse() * opt[i];
+        }
+        for (const auto& le : edge_loops_) {
+            if (!le || le->Level() != 0) continue;
+            const int a = static_cast<int>(le->GetVertex(0)->GetId());
+            const int b = static_cast<int>(le->GetVertex(1)->GetId());
+            if (a >= 0 && a < static_cast<int>(n)) weight[a] += 3.0;
+            if (b >= 0 && b < static_cast<int>(n)) weight[b] += 3.0;
+        }
+        std::vector<SE3> smoothed(n);
+        constexpr int kRadius = 8;
+        for (size_t i = 0; i < n; ++i) {
+            Vec3d t = Vec3d::Zero();
+            Vec3d r = Vec3d::Zero();
+            double ws = 0.0;
+            for (int d = -kRadius; d <= kRadius; ++d) {
+                const int j = static_cast<int>(i) + d;
+                if (j < 0 || j >= static_cast<int>(n)) continue;
+                const double w = weight[j] * std::exp(-0.5 * (d * d) / (4.0 * 4.0));
+                t += w * delta[j].translation();
+                r += w * delta[j].so3().log();
+                ws += w;
+            }
+            if (ws > 0.0) {
+                t /= ws;
+                r /= ws;
+                smoothed[i] = lio[i] * SE3(SO3::exp(r), t);
+            } else {
+                smoothed[i] = opt[i];
+            }
+        }
+        for (size_t i = 0; i < n; ++i) {
+            all_keyframes_[i]->SetOptPose(smoothed[i]);
+        }
+        for (size_t i = 0; i < kf_vert_.size() && i < n; ++i) {
+            kf_vert_[i]->SetEstimate(smoothed[i]);
+        }
+        if (loop_cb_) loop_cb_();
+        LOG(INFO) << "correction field smoothed over " << n << " keyframes (radius=8, loop-anchor weighted)";
+    }
     if (options_.with_height_ || all_keyframes_.empty() ||
         finalized_geometry_keyframes_ == all_keyframes_.size()) {
         return;
