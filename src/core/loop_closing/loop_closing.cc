@@ -240,7 +240,6 @@ void LoopClosing::ComputeLoopCandidates() {
         }
         succ_candidates.swap(unique);
     }
-    }
 
     if (options_.verbose_) {
         LOG(INFO) << "success: " << succ_candidates.size() << "/" << candidates_.size();
