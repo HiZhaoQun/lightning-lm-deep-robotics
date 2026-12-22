@@ -3,12 +3,15 @@
 //
 
 #include "core/loop_closing/loop_closing.h"
+#include <algorithm>
+#include "core/loop_closing/ground_plane_ba.h"
 #include <chrono>
 #include "common/keyframe.h"
 #include "common/loop_candidate.h"
 #include "utils/pointcloud_utils.h"
 
 #include <pcl/common/transforms.h>
+#include <pcl/kdtree/kdtree_flann.h>
 #include <pcl/registration/ndt.h>
 
 #include "core/opti_algo/algo_select.h"
@@ -158,7 +161,7 @@ void LoopClosing::ComputeLoopCandidates() {
     std::vector<LoopCandidate> succ_candidates;
     for (const auto& lc : candidates_) {
         LOG(INFO) << "candi " << lc.idx1_ << ", " << lc.idx2_ << " s: " << lc.ndt_score_;
-        if (lc.ndt_score_ > options_.ndt_score_th_) {
+        if (lc.ndt_score_ > options_.ndt_score_th_ && lc.overlap_ >= 0.55) {
             succ_candidates.emplace_back(lc);
         }
     }
@@ -248,6 +251,38 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     Vec3d t = T.block<3, 1>(0, 3);
 
     c.Tij_ = kf1->GetLIOPose().inverse() * SE3(q, t);
+
+    // Surface verification: NDT probability alone also rewards wall-only
+    // alignment, which is insensitive to z/roll/pitch. Check nearest-surface
+    // support before accepting the loop.
+    if (rough_map1 && rough_map2 && rough_map1->size() > 30 && rough_map2->size() > 30) {
+        CloudPtr aligned(new PointCloudType);
+        pcl::transformPointCloud(*rough_map2, *aligned, Tw2);
+        pcl::KdTreeFLANN<PointType> tree;
+        tree.setInputCloud(rough_map1);
+        std::vector<int> nn(1);
+        std::vector<float> d2(1);
+        std::vector<float> dist;
+        dist.reserve(aligned->size());
+        for (const auto& p : *aligned) {
+            if (tree.nearestKSearch(p, 1, nn, d2) > 0) dist.push_back(std::sqrt(d2[0]));
+        }
+        if (!dist.empty()) {
+            std::sort(dist.begin(), dist.end());
+            const size_t inliers = std::count_if(dist.begin(), dist.end(), [](float d) { return d <= 0.40f; });
+            c.overlap_ = static_cast<double>(inliers) / static_cast<double>(dist.size());
+            const double median = dist[dist.size() / 2];
+            LOG(INFO) << "loop verify " << c.idx1_ << "->" << c.idx2_ << " overlap=" << c.overlap_
+                      << " median=" << median << " score=" << c.ndt_score_;
+            if (c.overlap_ < 0.55 || median > 0.25 || inliers < 50) {
+                c.ndt_score_ = 0.0;
+            }
+        } else {
+            c.ndt_score_ = 0.0;
+        }
+    } else {
+        c.ndt_score_ = 0.0;
+    }
 
     // pcl::io::savePCDFileBinaryCompressed(
     //     "./data/lc_" + std::to_string(c.idx1_) + "_" + std::to_string(c.idx2_) + "_out.pcd", *output);
@@ -375,6 +410,22 @@ void LoopClosing::PoseOptimization() {
 
     // LOG(INFO) << "lc: cur kf " << cur_kf_->GetID() << ", opt: " << cur_kf_->GetOptPose().translation().transpose()
     //           << ", lio: " << cur_kf_->GetLIOPose().translation().transpose();
+}
+
+void LoopClosing::Finalize() {
+    WaitUntilIdle();
+    revisit_surface::Settings settings;
+    settings.ground_only = true;
+    settings.full_6dof = true;
+    const auto result = revisit_surface::RefineSurfaces(all_keyframes_, edge_loops_, info_motion_, info_loops_, settings);
+    if (result.changed) {
+        for (size_t i = 0; i < kf_vert_.size() && i < all_keyframes_.size(); ++i) {
+            kf_vert_[i]->SetEstimate(all_keyframes_[i]->GetOptPose());
+        }
+        if (loop_cb_) loop_cb_();
+    }
+    LOG(INFO) << "ground BA finalize: rounds=" << result.rounds << " pairs=" << result.pairs
+              << " factors=" << result.factors << " changed=" << result.changed;
 }
 
 }  // namespace lightning
