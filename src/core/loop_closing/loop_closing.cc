@@ -500,6 +500,11 @@ void LoopClosing::Finalize() {
     if (const char* gb = std::getenv("LIGHTNING_GROUND_BA"); gb && std::string(gb) == "1") {
         settings.ground_only = true;
         settings.full_6dof = true;
+        settings.pair_information = 2400.0;
+        settings.max_factors_per_pair = 360;
+        settings.max_anchors_per_query = 5;
+        settings.min_matches_per_pair = 20;
+        settings.voxel_leaf = 0.35;
     }
     const auto result = revisit_surface::RefineSurfaces(all_keyframes_, edge_loops_, info_motion_, info_loops_, settings);
     if (result.changed) {
