@@ -181,21 +181,67 @@ void LoopClosing::ComputeLoopCandidates() {
             succ_candidates.emplace_back(lc);
         }
     }
-    // Phase-2 consistency: a revisit must be supported by at least two
-    // independent historical anchors for the same query keyframe. A lone
-    // high NDT score can still be a repetitive-wall false match.
+    // Phase-2 consistency:
+    //  - strong surface overlap still needs >=2 independent anchors;
+    //  - weak (0.40..0.55) candidates enter pending and require PCM: an
+    //    independent loop whose local SE(3) cycle closes to <=0.38m / 2deg.
+    // This recovers real main-library revisits without accepting every
+    // repetitive wall match.
     if (!std::getenv("LIGHTNING_LEGACY_LOOP_FRAME") && !std::getenv("LIGHTNING_ALLOW_SINGLE_LOOP")) {
         std::map<int, int> per_query;
         for (const auto& lc : succ_candidates) ++per_query[lc.idx2_];
-        std::vector<LoopCandidate> corroborated;
+        std::vector<LoopCandidate> accepted;
+        std::vector<LoopCandidate> weak;
         for (const auto& lc : succ_candidates) {
-            if (per_query[lc.idx2_] >= 2) {
-                corroborated.emplace_back(lc);
+            if (lc.overlap_ >= 0.55) {
+                if (per_query[lc.idx2_] >= 2) accepted.emplace_back(lc);
+                else LOG(INFO) << "Revisit rejected: no corroborating anchor for query " << lc.idx2_;
             } else {
-                LOG(INFO) << "Revisit rejected: no corroborating anchor for query " << lc.idx2_;
+                weak.emplace_back(lc);
             }
         }
-        succ_candidates.swap(corroborated);
+        auto pcm_ok = [this](const LoopCandidate& c, const LoopCandidate& p) {
+            if (c.idx2_ <= p.idx2_) return false;
+            const int64_t d2 = static_cast<int64_t>(c.idx2_) - static_cast<int64_t>(p.idx2_);
+            const int64_t d1 = std::abs(static_cast<int64_t>(c.idx1_) - static_cast<int64_t>(p.idx1_));
+            if (d2 < 3 || d2 > 45 || d1 > 45) return false;
+            const SE3 T_p1_c1 = all_keyframes_.at(p.idx1_)->GetLIOPose().inverse() * all_keyframes_.at(c.idx1_)->GetLIOPose();
+            const SE3 T_p2_c2 = all_keyframes_.at(p.idx2_)->GetLIOPose().inverse() * all_keyframes_.at(c.idx2_)->GetLIOPose();
+            const SE3 cycle = p.Tij_.inverse() * T_p1_c1 * c.Tij_ * T_p2_c2.inverse();
+            return cycle.translation().norm() <= 0.38 && cycle.so3().log().norm() * 180.0 / M_PI <= 2.0;
+        };
+        auto try_pcm = [&](const LoopCandidate& c, const std::vector<LoopCandidate>& pool) {
+            for (const auto& p : pool) {
+                if (pcm_ok(c, p)) {
+                    LOG(INFO) << "PCM confirmed " << c.idx1_ << "->" << c.idx2_ << " by " << p.idx1_ << "->" << p.idx2_;
+                    return true;
+                }
+            }
+            return false;
+        };
+        // Strong accepted anchors are immediately available to confirm weak pending loops.
+        pcm_pool_.insert(pcm_pool_.end(), accepted.begin(), accepted.end());
+        if (pcm_pool_.size() > 80) pcm_pool_.erase(pcm_pool_.begin(), pcm_pool_.end() - 80);
+        for (auto& c : weak) {
+            if (try_pcm(c, pcm_pool_)) {
+                accepted.emplace_back(c);
+            } else {
+                pending_loops_.emplace_back(c);
+                LOG(INFO) << "PCM pending " << c.idx1_ << "->" << c.idx2_ << " overlap=" << c.overlap_;
+            }
+        }
+        // Retry pending loops against the newly accepted pool.
+        std::vector<LoopCandidate> still_pending;
+        for (const auto& c : pending_loops_) {
+            if (try_pcm(c, accepted)) {
+                accepted.emplace_back(c);
+            } else if (static_cast<int64_t>(cur_kf_->GetID()) <= static_cast<int64_t>(c.idx2_) + 45) {
+                still_pending.emplace_back(c);
+            }
+        }
+        pending_loops_.swap(still_pending);
+        pcm_pool_.insert(pcm_pool_.end(), accepted.begin(), accepted.end());
+        succ_candidates.swap(accepted);
     }
 
     if (options_.verbose_) {
