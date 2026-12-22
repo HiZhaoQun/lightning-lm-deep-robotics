@@ -177,7 +177,7 @@ void LoopClosing::ComputeLoopCandidates() {
     for (const auto& lc : candidates_) {
         LOG(INFO) << "candi " << lc.idx1_ << ", " << lc.idx2_ << " s: " << lc.ndt_score_;
         if (lc.ndt_score_ > options_.ndt_score_th_ &&
-            (std::getenv("LIGHTNING_LEGACY_LOOP_FRAME") || lc.overlap_ >= 0.40)) {
+            (std::getenv("LIGHTNING_LEGACY_LOOP_FRAME") || lc.overlap_ >= 0.55)) {
             succ_candidates.emplace_back(lc);
         }
     }
@@ -194,7 +194,15 @@ void LoopClosing::ComputeLoopCandidates() {
         std::vector<LoopCandidate> weak;
         for (const auto& lc : succ_candidates) {
             if (lc.overlap_ >= 0.55) {
-                if (per_query[lc.idx2_] >= 2) accepted.emplace_back(lc);
+                // PR6-style commit rule: a small correction relative to the
+                // current graph can be accepted from a single strong anchor;
+                // larger corrections still need >=2 independent anchors.
+                const SE3 pred = all_keyframes_.at(lc.idx1_)->GetOptPose().inverse() *
+                                 all_keyframes_.at(lc.idx2_)->GetOptPose();
+                const SE3 corr = pred.inverse() * lc.Tij_;
+                const bool small = corr.translation().norm() <= 1.0 &&
+                                   corr.so3().log().norm() * 180.0 / M_PI <= 3.5;
+                if (per_query[lc.idx2_] >= 2 || small) accepted.emplace_back(lc);
                 else LOG(INFO) << "Revisit rejected: no corroborating anchor for query " << lc.idx2_;
             } else {
                 weak.emplace_back(lc);
@@ -442,7 +450,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
             const double median = dists[dists.size() / 2];
             LOG(INFO) << "loop verify " << c.idx1_ << "->" << c.idx2_ << " overlap=" << c.overlap_
                       << " median=" << median << " score=" << c.ndt_score_;
-            if (c.overlap_ < 0.40 || median > 0.65 || inliers < 30) c.ndt_score_ = 0.0;
+            if (c.overlap_ < 0.55 || median > 0.25 || inliers < 50) c.ndt_score_ = 0.0;
         }
     } else {
         c.ndt_score_ = 0.0;
