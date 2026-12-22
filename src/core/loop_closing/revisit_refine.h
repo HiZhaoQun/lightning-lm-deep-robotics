@@ -25,16 +25,16 @@
 namespace lightning::revisit_refine {
 
 struct Params {
-    double pair_information = 90.0;
-    double voxel_size = 0.55;
-    int rounds = 2;
-    int max_factors_per_pair = 120;
-    int keyframe_stride = 3;
+    double pair_information = 100.0;
+    double voxel_size = 0.60;
+    int rounds = 1;
+    int max_factors_per_pair = 160;
+    int keyframe_stride = 1;
     int max_anchors_per_query = 3;
-    int min_factor_pairs = 24;
-    int min_total_factors = 90;
-    double max_translation_m = 1.5;
-    double max_angle_rad = 0.16;
+    int min_factor_pairs = 25;
+    int min_total_factors = 100;
+    double max_translation_m = 2.0;
+    double max_angle_rad = 0.20;
 };
 
 struct Result {

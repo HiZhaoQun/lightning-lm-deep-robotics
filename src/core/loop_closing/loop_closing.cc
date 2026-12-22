@@ -226,7 +226,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     double score = 0.0;
     // Own coarse-to-fine schedule; each level must remain a valid rigid
     // transform and converge before the next finer level is attempted.
-    for (double resolution : {8.0, 4.0, 2.0, 1.0}) {
+    for (double resolution : {10.0, 5.0, 2.0, 1.0}) {
         auto rough_target = VoxelGrid(target, resolution * 0.1);
         auto rough_source = VoxelGrid(source, resolution * 0.1);
         if (rough_target->size() < 8 || rough_source->size() < 8) return;
