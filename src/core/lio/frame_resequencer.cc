@@ -20,8 +20,11 @@ void FrameResequencer::Configure(const FrameResequenceOptions& options) {
     }
     enabled_ = true;
     Reset();
-    LOG(INFO) << "FrameResequencer enabled (chunk split + overlap merge): period=" << options_.window_ms
-              << " ms, lookahead=" << options_.lookahead_ms << " ms, min_points=" << options_.min_points
+    LOG(INFO) << "FrameResequencer enabled (chunk split + max-overlap merge): mode="
+              << (options_.trim_prev_tail ? "B4(trim previous tail at next.begin)" : "B3(no trim, overlap kept)")
+              << ", period=" << options_.window_ms << " ms, lookahead=" << options_.lookahead_ms
+              << " ms, min_points=" << options_.min_points
+              << ", overlap_merge_ratio=" << options_.overlap_merge_ratio
               << ", require_both_ring_groups=" << (options_.require_both_ring_groups ? "true" : "false")
               << ", ring_split=" << options_.ring_group_split;
 }
@@ -29,6 +32,8 @@ void FrameResequencer::Configure(const FrameResequenceOptions& options) {
 void FrameResequencer::Reset() {
     pending_.clear();
     imu_buffer_.clear();
+    has_held_frame_ = false;
+    held_frame_ = Frame();
     ref_msg_.reset();
     last_t_latest_ = 0.0;
     last_emitted_begin_ = -1.0;
@@ -36,6 +41,8 @@ void FrameResequencer::Reset() {
     emitted_points_ = 0;
     dropped_frames_ = 0;
     lone_group_frames_ = 0;
+    trimmed_tail_points_ = 0;
+    trimmed_tail_max_ms_ = 0.0;
 }
 
 int FrameResequencer::FindFieldOffset(const sensor_msgs::msg::PointCloud2& msg, const std::string& name) {
@@ -141,59 +148,158 @@ sensor_msgs::msg::PointCloud2::SharedPtr FrameResequencer::BuildOutput(const std
     return out;
 }
 
-void FrameResequencer::DrainReady(double ready_cut, std::vector<sensor_msgs::msg::PointCloud2::SharedPtr>& out,
-                                  bool flush) {
-    if (pending_.empty()) {
-        return;
-    }
+std::vector<FrameResequencer::Frame> FrameResequencer::BuildFrames() {
     std::sort(pending_.begin(), pending_.end(), [](const Chunk& a, const Chunk& b) {
         if (a.begin != b.begin) return a.begin < b.begin;
         return a.end < b.end;
     });
 
-    std::vector<Chunk> keep;
-    size_t i = 0;
-    while (i < pending_.size()) {
-        const double gb = pending_[i].begin;
-        double ge = pending_[i].end;
-        size_t j = i + 1;
-        while (j < pending_.size()) {
-            const double ov = std::min(ge, pending_[j].end) - pending_[j].begin;
-            const double dur_cur = ge - gb;
-            const double dur_new = pending_[j].end - pending_[j].begin;
-            const double threshold = std::max(0.005, 0.30 * std::min(dur_cur, dur_new));
-            if (ov >= threshold) {
-                ge = std::max(ge, pending_[j].end);
-                ++j;
-            } else {
-                break;
+    std::vector<Frame> frames;
+    const double ratio = options_.overlap_merge_ratio;
+    for (auto& c : pending_) {
+        int best = -1;
+        double best_overlap = 0.0;
+        const double dur_c = c.end - c.begin;
+        for (size_t fi = 0; fi < frames.size(); ++fi) {
+            auto& f = frames[fi];
+            if ((f.group_mask & (1u << c.group)) != 0) {
+                continue;  // never merge two chunks of the same ring group into one frame
+            }
+            const double ov = std::min(c.end, f.end) - std::max(c.begin, f.begin);
+            const double dur_f = f.end - f.begin;
+            const double threshold = std::max(0.005, ratio * std::min(dur_c, dur_f));
+            if (ov >= threshold && ov > best_overlap) {
+                best = static_cast<int>(fi);
+                best_overlap = ov;
             }
         }
-
-        if (flush || ge <= ready_cut + 1e-9) {
-            std::vector<TimedPoint> pts;
-            size_t total = 0;
-            for (size_t k = i; k < j; ++k) total += pending_[k].points.size();
-            pts.reserve(total);
-            for (size_t k = i; k < j; ++k) {
-                pts.insert(pts.end(), pending_[k].points.begin(), pending_[k].points.end());
-            }
-            std::sort(pts.begin(), pts.end(),
-                      [](const TimedPoint& a, const TimedPoint& b) { return a.t_abs < b.t_abs; });
-            auto msg = BuildOutput(pts, gb, ge);
-            if (msg) {
-                out.push_back(msg);
-            }
+        if (best >= 0) {
+            auto& f = frames[static_cast<size_t>(best)];
+            f.begin = std::min(f.begin, c.begin);
+            f.end = std::max(f.end, c.end);
+            f.group_mask |= (1u << c.group);
+            f.chunks.push_back(std::move(c));
         } else {
-            // A not-yet-ready earlier group must not be overtaken by later groups.
-            for (size_t k = i; k < pending_.size(); ++k) {
-                keep.push_back(std::move(pending_[k]));
-            }
-            break;
+            Frame f;
+            f.begin = c.begin;
+            f.end = c.end;
+            f.group_mask = (1u << c.group);
+            f.chunks.push_back(std::move(c));
+            frames.push_back(std::move(f));
         }
-        i = j;
     }
-    pending_ = std::move(keep);
+    std::sort(frames.begin(), frames.end(),
+              [](const Frame& a, const Frame& b) { return a.begin < b.begin; });
+    return frames;
+}
+
+bool FrameResequencer::EmitFrame(Frame& frame, std::vector<sensor_msgs::msg::PointCloud2::SharedPtr>& out) {
+    std::vector<TimedPoint> pts;
+    size_t total = 0;
+    for (const auto& c : frame.chunks) total += c.points.size();
+    pts.reserve(total);
+    for (auto& c : frame.chunks) {
+        for (auto& p : c.points) pts.push_back(std::move(p));
+    }
+    std::sort(pts.begin(), pts.end(), [](const TimedPoint& a, const TimedPoint& b) { return a.t_abs < b.t_abs; });
+    auto msg = BuildOutput(pts, frame.begin, frame.end);
+    if (msg) {
+        out.push_back(msg);
+    }
+    return msg != nullptr;
+}
+
+bool FrameResequencer::EmitTrimmedHeld(double cut, std::vector<sensor_msgs::msg::PointCloud2::SharedPtr>& out) {
+    if (!has_held_frame_) {
+        return false;
+    }
+    auto& f = held_frame_;
+    const double overlap_ms = std::max(0.0, (f.end - cut) * 1e3);
+    std::vector<TimedPoint> pts;
+    size_t total = 0;
+    for (const auto& c : f.chunks) total += c.points.size();
+    pts.reserve(total);
+    size_t dropped = 0;
+    double dropped_ms = 0.0;
+    for (auto& c : f.chunks) {
+        for (auto& p : c.points) {
+            if (p.t_abs < cut - 1e-12) {
+                pts.emplace_back(std::move(p));
+            } else {
+                ++dropped;
+                dropped_ms = std::max(dropped_ms, (p.t_abs - cut) * 1e3);
+            }
+        }
+    }
+    const bool had_overlap = dropped > 0;
+    trimmed_tail_points_ += dropped;
+    trimmed_tail_max_ms_ = std::max(trimmed_tail_max_ms_, dropped_ms);
+    if (had_overlap && (emitted_frames_ < 8 || emitted_frames_ % 100 == 0)) {
+        LOG(INFO) << "FrameResequencer B4 trim: prev=[" << std::fixed << std::setprecision(4) << f.begin << ","
+                  << f.end << ") cut=" << cut << " overlap_ms=" << overlap_ms << " dropped_pts=" << dropped
+                  << " max_dropped_tail_ms=" << dropped_ms << " kept_pts=" << pts.size();
+    }
+    bool ok = false;
+    if (pts.size() >= static_cast<size_t>(std::max(0, options_.min_points))) {
+        std::sort(pts.begin(), pts.end(), [](const TimedPoint& a, const TimedPoint& b) { return a.t_abs < b.t_abs; });
+        const double new_end = pts.back().t_abs;
+        auto msg = BuildOutput(pts, f.begin, new_end);
+        if (msg) {
+            out.push_back(msg);
+            ok = true;
+        }
+    } else {
+        dropped_frames_++;
+    }
+    has_held_frame_ = false;
+    held_frame_ = Frame();
+    return ok;
+}
+
+void FrameResequencer::DrainReady(double ready_cut, std::vector<sensor_msgs::msg::PointCloud2::SharedPtr>& out,
+                                  bool flush) {
+    if (pending_.empty() && !flush) {
+        return;
+    }
+    auto frames = BuildFrames();
+    pending_.clear();
+
+    std::vector<Frame> ready;
+    std::vector<Frame> keep;
+    bool keeping = false;
+    for (auto& f : frames) {
+        if (!keeping && (flush || f.end <= ready_cut + 1e-9)) {
+            ready.push_back(std::move(f));
+        } else {
+            keeping = true;
+            keep.push_back(std::move(f));
+        }
+    }
+    for (auto& f : keep) {
+        for (auto& c : f.chunks) {
+            pending_.push_back(std::move(c));
+        }
+    }
+
+    for (auto& f : ready) {
+        if (options_.trim_prev_tail) {
+            // B4: keep one frame pending until the next frame's actual begin is known.
+            if (has_held_frame_) {
+                EmitTrimmedHeld(f.begin, out);
+            }
+            held_frame_ = std::move(f);
+            has_held_frame_ = true;
+        } else {
+            // B3: no trim; adjacent frames may overlap, B2 rolling history deskews them.
+            EmitFrame(f, out);
+        }
+    }
+
+    if (flush && has_held_frame_) {
+        EmitFrame(held_frame_, out);
+        has_held_frame_ = false;
+        held_frame_ = Frame();
+    }
 }
 
 std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> FrameResequencer::IngestLidar(
@@ -317,7 +423,9 @@ std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> FrameResequencer::Flush() 
     }
     DrainReady(1e100, out, true);
     LOG(INFO) << "FrameResequencer flush: frames=" << emitted_frames_ << " points=" << emitted_points_
-              << " dropped_frames=" << dropped_frames_ << " lone_group_frames=" << lone_group_frames_;
+              << " dropped_frames=" << dropped_frames_ << " lone_group_frames=" << lone_group_frames_
+              << " trimmed_tail_points=" << trimmed_tail_points_
+              << " trimmed_tail_max_ms=" << std::fixed << std::setprecision(4) << trimmed_tail_max_ms_;
     return out;
 }
 

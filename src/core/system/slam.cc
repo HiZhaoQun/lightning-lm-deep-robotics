@@ -15,6 +15,7 @@
 #include "wrapper/slam_recorder.h"
 
 #include <yaml-cpp/yaml.h>
+#include <cstdlib>
 #include <filesystem>
 #include <opencv2/opencv.hpp>
 
@@ -41,6 +42,14 @@ bool SlamSystem::Init(const std::string& yaml_path) {
     options_.step_on_kf_ = yaml["system"]["step_on_kf"].as<bool>();
     if (yaml["fasterlio"]["lidar_type"].as<int>() == 3) {
         FrameResequenceOptions split_options;
+        if (const char* mode = std::getenv("LIGHTNING_FRAME_MODE")) {
+            const std::string m(mode);
+            split_options.trim_prev_tail = (m == "B4" || m == "b4" || m == "trim" || m == "trim_prev_tail");
+        }
+        if (const char* ratio = std::getenv("LIGHTNING_FRAME_OVERLAP_RATIO")) {
+            const double r = std::atof(ratio);
+            if (r > 0.0) split_options.overlap_merge_ratio = r;
+        }
         frame_resequencer_.Configure(split_options);
     }
 
