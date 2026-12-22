@@ -6,6 +6,7 @@
 #include "core/loop_closing/revisit_refine.h"
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include "common/keyframe.h"
 #include "common/loop_candidate.h"
 #include "utils/pointcloud_utils.h"
@@ -384,6 +385,11 @@ void LoopClosing::Finalize() {
     WaitUntilIdle();
     if (options_.with_height_ || all_keyframes_.empty() ||
         finalized_geometry_keyframes_ == all_keyframes_.size()) {
+        return;
+    }
+    if (std::getenv("LIGHTNING_NO_REVISIT_REFINE")) {
+        LOG(INFO) << "loop finalize geometry: revisit refinement disabled by env";
+        finalized_geometry_keyframes_ = all_keyframes_.size();
         return;
     }
     revisit_refine::Params params;
