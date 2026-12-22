@@ -1,4 +1,4 @@
-﻿//
+//
 // Created by xiang on 25-4-21.
 //
 
@@ -462,6 +462,10 @@ void LoopClosing::Finalize() {
         return;
     }
     revisit_surface::Settings settings;
+    if (const char* gb = std::getenv("LIGHTNING_GROUND_BA"); gb && std::string(gb) == "1") {
+        settings.ground_only = true;
+        settings.full_6dof = true;
+    }
     const auto result = revisit_surface::RefineSurfaces(all_keyframes_, edge_loops_, info_motion_, info_loops_, settings);
     if (result.changed) {
         for (size_t i = 0; i < kf_vert_.size() && i < all_keyframes_.size(); ++i) {
