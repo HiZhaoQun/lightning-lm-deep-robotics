@@ -337,6 +337,13 @@ void SlamSystem::FlushLidarFrames() {
         return;
     }
     const auto sub_frames = frame_resequencer_.Flush();
+    if (sub_frames.empty()) {
+        // A single-radar diagnostic may end with no further LiDAR frames
+        // (e.g. rear-only after the rear stream stops). Do not flush the
+        // accumulated tail IMU into an idle LIO queue.
+        frame_resequencer_.TakeBufferedIMU();
+        return;
+    }
     for (const auto& imu : frame_resequencer_.TakeBufferedIMU()) {
         lio_->ProcessIMU(imu);
     }
