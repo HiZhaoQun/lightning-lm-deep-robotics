@@ -54,6 +54,7 @@ class LoopClosing {
     /// 向回环中添加一个关键帧
     void AddKF(Keyframe::Ptr kf);
     void WaitUntilIdle() { kf_thread_.WaitUntilIdle(); }
+    void BatchOptimize();
 
     /// 如果检测到新地回环并发生了优化，则调用回调
     using LoopClosedCallback = std::function<void()>;

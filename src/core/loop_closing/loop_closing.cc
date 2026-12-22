@@ -377,4 +377,59 @@ void LoopClosing::PoseOptimization() {
     //           << ", lio: " << cur_kf_->GetLIOPose().translation().transpose();
 }
 
+void LoopClosing::BatchOptimize() {
+    WaitUntilIdle();
+    if (all_keyframes_.size() < 2) return;
+    miao::OptimizerConfig cfg(miao::AlgorithmType::LEVENBERG_MARQUARDT,
+                              miao::LinearSolverType::LINEAR_SOLVER_SPARSE_EIGEN, false);
+    cfg.incremental_mode_ = false;
+    cfg.parallel_ = false;
+    auto opt = miao::SetupOptimizer<6, 3>(cfg);
+    std::vector<std::shared_ptr<miao::VertexSE3>> verts;
+    for (size_t i = 0; i < all_keyframes_.size(); ++i) {
+        auto v = std::make_shared<miao::VertexSE3>();
+        v->SetId(static_cast<int>(i));
+        v->SetEstimate(all_keyframes_[i]->GetOptPose());
+        if (i == 0) v->SetFixed(true);
+        opt->AddVertex(v);
+        verts.push_back(v);
+    }
+    for (size_t j = 1; j < all_keyframes_.size(); ++j) {
+        auto e = std::make_shared<miao::EdgeSE3>();
+        e->SetVertex(0, verts[j - 1]);
+        e->SetVertex(1, verts[j]);
+        e->SetMeasurement(all_keyframes_[j - 1]->GetLIOPose().inverse() * all_keyframes_[j]->GetLIOPose());
+        e->SetInformation(info_motion_);
+        opt->AddEdge(e);
+    }
+    size_t used = 0, skipped = 0;
+    for (const auto& le : edge_loops_) {
+        if (!le || le->Level() != 0) { ++skipped; continue; }
+        const int a = static_cast<int>(le->GetVertex(0)->GetId());
+        const int b = static_cast<int>(le->GetVertex(1)->GetId());
+        if (a < 0 || b < 0 || a >= static_cast<int>(verts.size()) || b >= static_cast<int>(verts.size())) continue;
+        auto e = std::make_shared<miao::EdgeSE3>();
+        e->SetVertex(0, verts[a]);
+        e->SetVertex(1, verts[b]);
+        e->SetMeasurement(le->GetMeasurement());
+        e->SetInformation(info_loops_);
+        auto rk = std::make_shared<miao::RobustKernelCauchy>();
+        rk->SetDelta(options_.rk_loop_th_);
+        e->SetRobustKernel(rk);
+        opt->AddEdge(e);
+        ++used;
+    }
+    opt->InitializeOptimization();
+    opt->Optimize(50);
+    for (size_t i = 0; i < all_keyframes_.size(); ++i) {
+        all_keyframes_[i]->SetOptPose(verts[i]->Estimate());
+    }
+    for (size_t i = 0; i < kf_vert_.size() && i < all_keyframes_.size(); ++i) {
+        kf_vert_[i]->SetEstimate(all_keyframes_[i]->GetOptPose());
+    }
+    if (loop_cb_) loop_cb_();
+    LOG(INFO) << "batch full-cycle BA complete: vertices=" << all_keyframes_.size()
+              << " active_loops=" << used << " skipped_loops=" << skipped;
+}
+
 }  // namespace lightning

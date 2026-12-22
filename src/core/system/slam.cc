@@ -159,6 +159,7 @@ SlamSystem::~SlamSystem() {
     FinishRecording();
     LOG(INFO) << "SLAM input: lidar=" << lidar_messages_ << ", imu=" << imu_messages_;
     if (lc_) lc_->WaitUntilIdle();
+    if (lc_) lc_->BatchOptimize();
     if (ui_) {
         ui_->Quit();
     }
