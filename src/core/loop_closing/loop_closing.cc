@@ -10,6 +10,7 @@
 #include "utils/pointcloud_utils.h"
 
 #include <pcl/common/transforms.h>
+#include <pcl/kdtree/kdtree_flann.h>
 #include <pcl/registration/ndt.h>
 
 #include "core/opti_algo/algo_select.h"
@@ -175,7 +176,7 @@ void LoopClosing::ComputeLoopCandidates() {
     std::vector<LoopCandidate> succ_candidates;
     for (const auto& lc : candidates_) {
         LOG(INFO) << "candi " << lc.idx1_ << ", " << lc.idx2_ << " s: " << lc.ndt_score_;
-        if (lc.ndt_score_ > options_.ndt_score_th_) {
+        if (lc.ndt_score_ > options_.ndt_score_th_ && lc.overlap_ >= 0.55) {
             succ_candidates.emplace_back(lc);
         }
     }
@@ -265,6 +266,34 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     Vec3d t = T.block<3, 1>(0, 3);
 
     c.Tij_ = kf1->GetLIOPose().inverse() * SE3(q, t);
+    // Verify the final NDT pose against the target surface. A high NDT
+    // probability on a wall-only alignment is not enough when the candidate
+    // range is enlarged to recover distant short loops.
+    if (rough_map1 && rough_map2 && rough_map1->size() > 30 && rough_map2->size() > 30) {
+        CloudPtr aligned(new PointCloudType);
+        pcl::transformPointCloud(*rough_map2, *aligned, Tw2);
+        pcl::KdTreeFLANN<PointType> tree;
+        tree.setInputCloud(rough_map1);
+        std::vector<int> nn(1);
+        std::vector<float> d2(1);
+        std::vector<float> dists;
+        for (const auto& p : *aligned) {
+            if (tree.nearestKSearch(p, 1, nn, d2) > 0) dists.push_back(std::sqrt(d2[0]));
+        }
+        if (!dists.empty()) {
+            std::sort(dists.begin(), dists.end());
+            const size_t inl = std::count_if(dists.begin(), dists.end(), [](float d) { return d <= 0.40f; });
+            c.overlap_ = static_cast<double>(inl) / static_cast<double>(dists.size());
+            const double med = dists[dists.size() / 2];
+            LOG(INFO) << "loop verify " << c.idx1_ << "->" << c.idx2_ << " overlap=" << c.overlap_
+                      << " median=" << med << " score=" << c.ndt_score_;
+            if (c.overlap_ < 0.55 || med > 0.25 || inl < 50) c.ndt_score_ = 0.0;
+        } else {
+            c.ndt_score_ = 0.0;
+        }
+    } else {
+        c.ndt_score_ = 0.0;
+    }
 
     // pcl::io::savePCDFileBinaryCompressed(
     //     "./data/lc_" + std::to_string(c.idx1_) + "_" + std::to_string(c.idx2_) + "_out.pcd", *output);
