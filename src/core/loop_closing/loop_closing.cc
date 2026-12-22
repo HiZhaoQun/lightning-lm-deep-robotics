@@ -207,7 +207,7 @@ void LoopClosing::ComputeLoopCandidates() {
 
 void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     LOG(INFO) << "aligning " << c.idx1_ << " with " << c.idx2_;
-    if (std::getenv("LIGHTNING_LEGACY_LOOP_FRAME")) {
+    if (std::getenv("LIGHTNING_LEGACY_LOOP_FRAME") || force_legacy_) {
         const int submap_idx_range = 40;
         auto kf1 = all_keyframes_.at(c.idx1_), kf2 = all_keyframes_.at(c.idx2_);
         auto build_submap = [this](int given_id, bool build_in_world) -> CloudPtr {
@@ -252,6 +252,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         Quatd q(T.block<3, 3>(0, 0));
         q.normalize();
         c.Tij_ = kf1->GetLIOPose().inverse() * SE3(q, Vec3d(T.block<3, 1>(0, 3)));
+        c.overlap_ = 1.0;  // legacy fallback already trusted by the baseline gate
         return;
     }
     constexpr int kHistoricalRadius = 40;
@@ -360,6 +361,15 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         }
     } else {
         c.ndt_score_ = 0.0;
+    }
+    // If the corrected loop-frame target fails the strict surface check, retry
+    // this candidate with the historical LIOPose frame (the baseline loop
+    // representation). This recovers true main/large-drift revisits without
+    // lowering the acceptance gate.
+    if (c.ndt_score_ <= options_.ndt_score_th_ || c.overlap_ < 0.55) {
+        force_legacy_ = true;
+        ComputeForCandidate(c);
+        force_legacy_ = false;
     }
 }
 

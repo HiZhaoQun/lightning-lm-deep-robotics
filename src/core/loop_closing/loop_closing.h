@@ -84,6 +84,7 @@ class LoopClosing {
     Keyframe::Ptr cur_kf_ = nullptr;
     std::vector<Keyframe::Ptr> all_keyframes_;
     std::vector<LoopCandidate> candidates_;
+    bool force_legacy_ = false;
 
     AsyncMessageProcess<Keyframe::Ptr> kf_thread_;
 
