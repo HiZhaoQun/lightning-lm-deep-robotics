@@ -1,4 +1,4 @@
-//
+﻿//
 // Created by xiang on 25-4-21.
 //
 
@@ -181,21 +181,65 @@ void LoopClosing::ComputeLoopCandidates() {
             succ_candidates.emplace_back(lc);
         }
     }
-    // Phase-2 consistency: a revisit must be supported by at least two
-    // independent historical anchors for the same query keyframe. A lone
-    // high NDT score can still be a repetitive-wall false match.
+    // Phase-2 consistency:
+    //  - a query with >=2 independent anchors is accepted directly;
+    //  - otherwise, accept a single-anchor candidate only when it belongs to a
+    //    consecutive revisit chain (>=3 consecutive queries, smooth anchors,
+    //    local SE(3) cycle error <=0.4m / 2.5deg). Once the chain is confirmed
+    //    its corrections are not capped by an angle threshold.
     if (!std::getenv("LIGHTNING_LEGACY_LOOP_FRAME") && !std::getenv("LIGHTNING_ALLOW_SINGLE_LOOP")) {
         std::map<int, int> per_query;
         for (const auto& lc : succ_candidates) ++per_query[lc.idx2_];
-        std::vector<LoopCandidate> corroborated;
+        std::vector<LoopCandidate> accepted;
         for (const auto& lc : succ_candidates) {
-            if (per_query[lc.idx2_] >= 2) {
-                corroborated.emplace_back(lc);
+            if (per_query[lc.idx2_] >= 2) accepted.emplace_back(lc);
+        }
+        if (!succ_candidates.empty()) {
+            const auto best = *std::max_element(succ_candidates.begin(), succ_candidates.end(),
+                                                [](const LoopCandidate& a, const LoopCandidate& b) {
+                                                    return a.ndt_score_ < b.ndt_score_;
+                                                });
+            auto chain_link_ok = [this](const LoopCandidate& p, const LoopCandidate& c) {
+                const int64_t dq = static_cast<int64_t>(c.idx2_) - static_cast<int64_t>(p.idx2_);
+                const int64_t da = static_cast<int64_t>(c.idx1_) - static_cast<int64_t>(p.idx1_);
+                if (dq < 1 || dq > 3 || std::abs(da) > 8) return false;
+                const SE3 T_p1_c1 = all_keyframes_.at(p.idx1_)->GetLIOPose().inverse() * all_keyframes_.at(c.idx1_)->GetLIOPose();
+                const SE3 T_p2_c2 = all_keyframes_.at(p.idx2_)->GetLIOPose().inverse() * all_keyframes_.at(c.idx2_)->GetLIOPose();
+                const SE3 cycle = p.Tij_.inverse() * T_p1_c1 * c.Tij_ * T_p2_c2.inverse();
+                return cycle.translation().norm() <= 0.40 &&
+                       cycle.so3().log().norm() * 180.0 / M_PI <= 2.5;
+            };
+            const bool continuous = !loop_chain_.empty() &&
+                                    (best.idx2_ - last_chain_query_) <= 3 &&
+                                    chain_link_ok(loop_chain_.back(), best);
+            if (continuous) {
+                loop_chain_.emplace_back(best);
             } else {
-                LOG(INFO) << "Revisit rejected: no corroborating anchor for query " << lc.idx2_;
+                loop_chain_.clear();
+                loop_chain_.emplace_back(best);
+                chain_added_ = 0;
+            }
+            last_chain_query_ = static_cast<int>(best.idx2_);
+            if (loop_chain_.size() >= 3 && chain_added_ < loop_chain_.size()) {
+                for (size_t i = chain_added_; i < loop_chain_.size(); ++i) {
+                    accepted.emplace_back(loop_chain_[i]);
+                }
+                chain_added_ = loop_chain_.size();
+                LOG(INFO) << "consecutive loop chain confirmed: len=" << loop_chain_.size()
+                          << " query=" << best.idx2_ << " anchor=" << best.idx1_;
             }
         }
-        succ_candidates.swap(corroborated);
+        // Deduplicate accepted candidates by (anchor, query).
+        std::vector<LoopCandidate> unique;
+        for (const auto& c : accepted) {
+            bool dup = false;
+            for (const auto& u : unique) {
+                if (u.idx1_ == c.idx1_ && u.idx2_ == c.idx2_) { dup = true; break; }
+            }
+            if (!dup) unique.emplace_back(c);
+        }
+        succ_candidates.swap(unique);
+    }
     }
 
     if (options_.verbose_) {
