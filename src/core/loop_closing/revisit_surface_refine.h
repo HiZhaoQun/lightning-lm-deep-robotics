@@ -1,4 +1,4 @@
-﻿// Revisit surface refinement: a local point-to-plane refinement around already
+// Revisit surface refinement: a local point-to-plane refinement around already
 // verified revisits.  This is a clean-room implementation for this project; the
 // high-level ideas (surface constraints after loop verification, weak vertical
 // gauge, multi-pass support) are discussed in the project's design notes and
@@ -45,6 +45,9 @@ struct Settings {
     // 6-DoF odometry/loop information (no weakened z/roll/pitch, no weak-z prior).
     bool ground_only = false;
     bool full_6dof = false;
+    // Vertical-only merge: freeze XY/yaw at the current graph, solve only
+    // z/roll/pitch against ground patches after loops are confirmed.
+    bool vertical_only = false;
     double ground_z_min = -2.8;
     double ground_z_max = -0.65;
     double ground_min_abs_nz = 0.85;
@@ -235,6 +238,11 @@ inline Summary RefineSurfaces(const std::vector<Keyframe::Ptr>& frames,
         std::sort(items.begin(), items.end());
         for (const auto& [d2, i] : items) ordered.emplace_back(i, j);
     }
+    if (cfg.ground_only) {
+        for (int i = 1; i < static_cast<int>(frames.size()); ++i) {
+            ordered.emplace_back(i - 1, i);
+        }
+    }
 
     std::map<int, std::unique_ptr<SurfaceSet>> cache;
     for (const auto& [i, j] : ordered) {
@@ -249,7 +257,17 @@ inline Summary RefineSurfaces(const std::vector<Keyframe::Ptr>& frames,
     Mat6d odom_info = motion_information;
     Mat6d loop_info = loop_information;
     Mat6d prior_info = Mat6d::Zero();
-    if (!cfg.full_6dof) {
+    if (cfg.vertical_only) {
+        odom_info.setZero();
+        odom_info(2, 2) = 1.0 / (0.60 * 0.60);
+        odom_info(3, 3) = odom_info(4, 4) = 1.0 / std::pow(3.0 * M_PI / 180.0, 2);
+        loop_info.setZero();
+        prior_info.setZero();
+        prior_info(0, 0) = prior_info(1, 1) = 1.0e6;
+        prior_info(5, 5) = 1.0e6;
+        prior_info(2, 2) = 1.0 / (2.0 * 2.0);
+        prior_info(3, 3) = prior_info(4, 4) = 1.0 / std::pow(2.0 * M_PI / 180.0, 2);
+    } else if (!cfg.full_6dof) {
         const double z_info = 1.0 / (cfg.odom_z_sigma * cfg.odom_z_sigma);
         const double rp_cap = 4.0 / std::pow(cfg.odom_rp_sigma_deg * M_PI / 180.0, 2);
         odom_info(2, 2) = std::min(odom_info(2, 2), z_info);
@@ -284,7 +302,7 @@ inline Summary RefineSurfaces(const std::vector<Keyframe::Ptr>& frames,
             if (i == 0) v->SetFixed(true);
             opt->AddVertex(v);
             verts.push_back(v);
-            if (i > 0 && !cfg.full_6dof) {
+            if (i > 0 && (!cfg.full_6dof || cfg.vertical_only)) {
                 auto pe = std::make_shared<GaugePriorFactor>();
                 pe->SetVertex(0, v);
                 pe->SetMeasurement(initial[i]);
@@ -301,6 +319,7 @@ inline Summary RefineSurfaces(const std::vector<Keyframe::Ptr>& frames,
             opt->AddEdge(e);
         }
         for (const auto& le : loops) {
+            if (cfg.vertical_only) break;
             if (!le || le->Level() != 0) continue;
             auto e = std::make_shared<miao::EdgeSE3>();
             e->SetVertex(0, verts.at(le->GetVertex(0)->GetId()));
@@ -379,7 +398,7 @@ inline Summary RefineSurfaces(const std::vector<Keyframe::Ptr>& frames,
             max_dt = std::max(max_dt, d.translation().norm());
             max_dr_deg = std::max(max_dr_deg, d.so3().log().norm() * 180.0 / M_PI);
         }
-        LOG(INFO) << (cfg.ground_only ? "ground_surface_ba round=" : "revisit_surface round=") << round << " pairs=" << pair_cnt << " factors=" << factors.size()
+        LOG(INFO) << (cfg.vertical_only ? "vertical_ground_merge round=" : (cfg.ground_only ? "ground_surface_ba round=" : "revisit_surface round=")) << round << " pairs=" << pair_cnt << " factors=" << factors.size()
                   << " cost=" << before_cost << "->" << after_cost << " max_dt=" << max_dt
                   << " max_dr_deg=" << max_dr_deg;
         if (!finite || !std::isfinite(after_cost) || before_cost <= 0.0 || after_cost > before_cost ||

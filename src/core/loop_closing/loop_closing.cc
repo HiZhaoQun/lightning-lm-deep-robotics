@@ -501,6 +501,16 @@ void LoopClosing::Finalize() {
         settings.ground_only = true;
         settings.full_6dof = true;
     }
+    if (const char* vm = std::getenv("LIGHTNING_VERTICAL_MERGE"); vm && std::string(vm) == "1") {
+        settings.ground_only = true;
+        settings.full_6dof = false;
+        settings.vertical_only = true;
+        settings.pair_information = 1200.0;
+        settings.max_factors_per_pair = 300;
+        settings.max_anchors_per_query = 5;
+        settings.min_matches_per_pair = 20;
+        settings.voxel_leaf = 0.35;
+    }
     const auto result = revisit_surface::RefineSurfaces(all_keyframes_, edge_loops_, info_motion_, info_loops_, settings);
     if (result.changed) {
         for (size_t i = 0; i < kf_vert_.size() && i < all_keyframes_.size(); ++i) {
