@@ -177,7 +177,7 @@ void LoopClosing::ComputeLoopCandidates() {
     for (const auto& lc : candidates_) {
         LOG(INFO) << "candi " << lc.idx1_ << ", " << lc.idx2_ << " s: " << lc.ndt_score_;
         if (lc.ndt_score_ > options_.ndt_score_th_ &&
-            (std::getenv("LIGHTNING_LEGACY_LOOP_FRAME") || lc.overlap_ >= 0.55)) {
+            (std::getenv("LIGHTNING_LEGACY_LOOP_FRAME") || lc.overlap_ >= 0.40)) {
             succ_candidates.emplace_back(lc);
         }
     }
@@ -396,7 +396,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
             const double median = dists[dists.size() / 2];
             LOG(INFO) << "loop verify " << c.idx1_ << "->" << c.idx2_ << " overlap=" << c.overlap_
                       << " median=" << median << " score=" << c.ndt_score_;
-            if (c.overlap_ < 0.55 || median > 0.25 || inliers < 50) c.ndt_score_ = 0.0;
+            if (c.overlap_ < 0.40 || median > 0.65 || inliers < 30) c.ndt_score_ = 0.0;
         }
     } else {
         c.ndt_score_ = 0.0;
