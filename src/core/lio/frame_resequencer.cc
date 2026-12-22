@@ -1,10 +1,11 @@
-#include "core/lio/frame_resequencer.h"
+﻿#include "core/lio/frame_resequencer.h"
 
 #include <glog/logging.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <iomanip>
 #include <limits>
 #include <set>
@@ -334,6 +335,12 @@ std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> FrameResequencer::IngestLi
         return out;
     }
 
+    int only_group = -1;
+    if (const char* only = std::getenv("LIGHTNING_ONLY_GROUP")) {
+        const std::string o(only);
+        if (o == "front") only_group = 0;
+        else if (o == "rear") only_group = 1;
+    }
     std::vector<TimedPoint> msg_points[2];
     double t_latest_msg = -std::numeric_limits<double>::infinity();
     for (size_t i = 0; i < npts; ++i) {
@@ -348,6 +355,7 @@ std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> FrameResequencer::IngestLi
             std::memcpy(&ring, ptr + ring_off, sizeof(uint16_t));
         }
         const int g = (static_cast<int>(ring) < options_.ring_group_split) ? 0 : 1;
+        if (only_group >= 0 && g != only_group) continue;
         TimedPoint point;
         point.t_abs = t;
         point.ring = ring;
