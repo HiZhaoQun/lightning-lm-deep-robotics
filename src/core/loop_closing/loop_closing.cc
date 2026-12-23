@@ -1,4 +1,4 @@
-﻿//
+//
 // Created by xiang on 25-4-21.
 //
 
@@ -370,31 +370,50 @@ void LoopClosing::PoseOptimization() {
     optimizer_->Optimize(20);
     /// remove outliers
     int cnt_outliers = 0;
-    bool rejected = false;
-    for (auto& e : edge_loops_) {
-        if (e->Level() != 0) {
-            ++cnt_outliers;
-            continue;
+    if (std::getenv("LIGHTNING_LOOP_IRLS")) {
+        for (auto& e : edge_loops_) if (e->Level() != 0) ++cnt_outliers;
+        for (int round = 0; round < 3; ++round) {
+            bool rejected = false;
+            int removed = 0;
+            for (auto& e : edge_loops_) {
+                if (e->Level() != 0) continue;
+                e->ComputeError();
+                const double chi2 = e->Chi2();
+                const double limit = e->GetRobustKernel() ? e->GetRobustKernel()->Delta() : options_.rk_loop_th_;
+                if (!std::isfinite(chi2) || chi2 > limit) {
+                    e->SetLevel(1);
+                    rejected = true;
+                    cnt_outliers++;
+                    ++removed;
+                }
+            }
+            LOG(INFO) << "loop IRLS round=" << round << " removed=" << removed << " total_outliers=" << cnt_outliers;
+            if (!rejected) break;
+            for (size_t i = 0; i < kf_vert_.size(); ++i) kf_vert_[i]->SetEstimate(before_solve[i]);
+            optimizer_->InitializeOptimization();
+            optimizer_->Optimize(20);
         }
-        if (e->GetRobustKernel() == nullptr) {
-            continue;
+    } else {
+        bool rejected = false;
+        for (auto& e : edge_loops_) {
+            if (e->Level() != 0) {
+                ++cnt_outliers;
+                continue;
+            }
+            if (e->GetRobustKernel() == nullptr) continue;
+            if (!std::isfinite(e->Chi2()) || e->Chi2() > e->GetRobustKernel()->Delta()) {
+                e->SetLevel(1);
+                rejected = true;
+                cnt_outliers++;
+            } else {
+                e->SetRobustKernel(nullptr);
+            }
         }
-
-        if (!std::isfinite(e->Chi2()) || e->Chi2() > e->GetRobustKernel()->Delta()) {
-            e->SetLevel(1);
-            rejected = true;
-            cnt_outliers++;
-        } else {
-            e->SetRobustKernel(nullptr);
+        if (rejected) {
+            for (size_t i = 0; i < kf_vert_.size(); ++i) kf_vert_[i]->SetEstimate(before_solve[i]);
+            optimizer_->InitializeOptimization();
+            optimizer_->Optimize(20);
         }
-    }
-
-    // Publish/export a solution that no longer contains the rejected constraints.
-    if (rejected) {
-        // Avoid retaining the free graph's gauge shift from a rejected solve.
-        for (size_t i = 0; i < kf_vert_.size(); ++i) kf_vert_[i]->SetEstimate(before_solve[i]);
-        optimizer_->InitializeOptimization();
-        optimizer_->Optimize(20);
     }
     for (const auto& e : edge_loops_) {
         if (e->Level() == 0 && e->GetVertex(1)->GetId() == cur_kf_->GetID()) {
