@@ -486,4 +486,82 @@ void LoopClosing::PoseOptimization() {
     //           << ", lio: " << cur_kf_->GetLIOPose().translation().transpose();
 }
 
+void LoopClosing::ReRegisterLoops() {
+    if (!std::getenv("LIGHTNING_LOOP_REREG")) return;
+    if (all_keyframes_.size() < 2 || !optimizer_) return;
+    const int rounds = std::getenv("LIGHTNING_REREG_ROUNDS") ? std::atoi(std::getenv("LIGHTNING_REREG_ROUNDS")) : 2;
+    const int submap_idx_range = 40;
+    for (int round = 0; round < rounds; ++round) {
+        const auto t0 = std::chrono::steady_clock::now();
+        int updated = 0, tried = 0, rejected = 0;
+        for (auto& e : edge_loops_) {
+            if (!e || e->Level() != 0) continue;
+            const int a = static_cast<int>(e->GetVertex(0)->GetId());
+            const int b = static_cast<int>(e->GetVertex(1)->GetId());
+            if (a < 0 || b < 0 || a >= static_cast<int>(all_keyframes_.size()) || b >= static_cast<int>(all_keyframes_.size())) continue;
+            ++tried;
+            CloudPtr target(new PointCloudType);
+            for (int d = -submap_idx_range; d < submap_idx_range; d += 4) {
+                const int id = a + d;
+                if (id < 0 || id >= static_cast<int>(all_keyframes_.size())) continue;
+                auto kf = all_keyframes_[id];
+                if (!kf->GetCloud() || kf->GetCloud()->empty()) continue;
+                CloudPtr tr(new PointCloudType);
+                pcl::transformPointCloud(*kf->GetCloud(), *tr, kf->GetOptPose().matrix().cast<float>());
+                *target += *tr;
+            }
+            CloudPtr source = all_keyframes_[b]->GetCloud();
+            if (!source || source->empty() || target->size() < 100) { ++rejected; continue; }
+            Mat4f Tw2 = all_keyframes_[b]->GetOptPose().matrix().cast<float>();
+            CloudPtr output(new PointCloudType);
+            for (double r : {10.0, 5.0, 2.0, 1.0}) {
+                pcl::NormalDistributionsTransform<PointType, PointType> ndt;
+                ndt.setTransformationEpsilon(0.05);
+                ndt.setStepSize(0.7);
+                ndt.setMaximumIterations(40);
+                ndt.setResolution(r);
+                auto tgt = VoxelGrid(target, r * 0.1);
+                auto src = VoxelGrid(source, r * 0.1);
+                if (tgt->size() < 30 || src->size() < 30) continue;
+                ndt.setInputTarget(tgt);
+                ndt.setInputSource(src);
+                ndt.align(*output, Tw2);
+                Tw2 = ndt.getFinalTransformation();
+            }
+            Mat4d T = Tw2.cast<double>();
+            Quatd q(T.block<3, 3>(0, 0));
+            q.normalize();
+            SE3 new_meas = all_keyframes_[a]->GetOptPose().inverse() * SE3(q, T.block<3, 1>(0, 3));
+            const SE3 delta = e->GetMeasurement().inverse() * new_meas;
+            if (delta.translation().norm() > 0.50 || delta.so3().log().norm() * 180.0 / M_PI > 5.0) {
+                ++rejected;
+                continue;
+            }
+            pcl::KdTreeFLANN<PointType> tree;
+            tree.setInputCloud(target);
+            std::vector<int> nn(1);
+            std::vector<float> d2(1), ds;
+            for (const auto& p : *output) {
+                if (tree.nearestKSearch(p, 1, nn, d2) > 0) ds.push_back(std::sqrt(d2[0]));
+            }
+            if (ds.size() < 100) { ++rejected; continue; }
+            std::sort(ds.begin(), ds.end());
+            const double ov = static_cast<double>(std::count_if(ds.begin(), ds.end(), [](float d) { return d <= 0.40f; })) / ds.size();
+            const double med = ds[ds.size() / 2];
+            if (ov < 0.60 || med > 0.20) { ++rejected; continue; }
+            e->SetMeasurement(new_meas);
+            ++updated;
+        }
+        optimizer_->InitializeOptimization();
+        optimizer_->Optimize(20);
+        for (auto& v : kf_vert_) {
+            all_keyframes_[v->GetId()]->SetOptPose(v->Estimate());
+        }
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        LOG(INFO) << "loop re-registration round=" << round << " tried=" << tried
+                  << " updated=" << updated << " rejected=" << rejected << " time=" << sec << "s";
+    }
+    if (loop_cb_) loop_cb_();
+}
+
 }  // namespace lightning
