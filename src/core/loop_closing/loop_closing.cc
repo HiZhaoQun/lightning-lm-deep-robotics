@@ -203,9 +203,11 @@ void LoopClosing::ComputeLoopCandidates() {
         const bool long_allowed = !last_long_loop_kf_ ||
             (static_cast<int64_t>(cur_id) - static_cast<int64_t>(last_long_loop_kf_->GetID()) > long_gap);
         if (long_allowed) {
-            // Long revisits (upper loop) need a denser sequence than the main
-            // building short loops. Keep all verified long candidates.
-            for (const auto& c : long_loops) selected.emplace_back(c);
+            if (std::getenv("LIGHTNING_LONG_FIRST")) {
+                if (!long_loops.empty()) selected.emplace_back(long_loops.front());
+            } else {
+                for (const auto& c : long_loops) selected.emplace_back(c);
+            }
         }
         LOG(INFO) << "loop hybrid: q=" << cur_id << " short_in=" << short_loops.size()
                   << " short_allowed=" << short_allowed << " long_in=" << long_loops.size()
