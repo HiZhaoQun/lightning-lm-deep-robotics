@@ -1,4 +1,4 @@
-﻿//
+//
 // Created by xiang on 25-4-21.
 //
 
@@ -124,7 +124,8 @@ void LoopClosing::DetectLoopCandidates() {
     auto& kfs_mapping = all_keyframes_;
     Keyframe::Ptr check_first = nullptr;
 
-    if (last_loop_kf_ && (cur_kf_->GetID() - last_loop_kf_->GetID()) <= options_.loop_kf_gap_) {
+    const bool adaptive = std::getenv("LIGHTNING_ADAPTIVE_GAP") != nullptr;
+    if (!adaptive && last_loop_kf_ && (cur_kf_->GetID() - last_loop_kf_->GetID()) <= options_.loop_kf_gap_) {
         LOG(INFO) << "skip because last loop kf: " << last_loop_kf_->GetID();
         return;
     }
@@ -148,6 +149,12 @@ void LoopClosing::DetectLoopCandidates() {
         double range_th = options_.max_range_;
 
         if (t2d < range_th) {
+            if (adaptive) {
+                const bool long_revisit = (cur_kf_->GetID() - kf->GetID()) > 100;
+                const Keyframe::Ptr last = long_revisit ? last_long_loop_kf_ : last_short_loop_kf_;
+                const int gap = long_revisit ? 5 : options_.loop_kf_gap_;
+                if (last && (cur_kf_->GetID() - last->GetID()) <= gap) continue;
+            }
             LoopCandidate c(kf->GetID(), cur_kf_->GetID());
             c.Tij_ = kf->GetLIOPose().inverse() * cur_kf_->GetLIOPose();
 
@@ -399,6 +406,10 @@ void LoopClosing::PoseOptimization() {
     for (const auto& e : edge_loops_) {
         if (e->Level() == 0 && e->GetVertex(1)->GetId() == cur_kf_->GetID()) {
             last_loop_kf_ = cur_kf_;
+            const int64_t anchor_gap = static_cast<int64_t>(cur_kf_->GetID()) -
+                                       static_cast<int64_t>(e->GetVertex(0)->GetId());
+            if (anchor_gap > 100) last_long_loop_kf_ = cur_kf_;
+            else last_short_loop_kf_ = cur_kf_;
             break;
         }
     }

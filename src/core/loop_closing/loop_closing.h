@@ -77,6 +77,8 @@ class LoopClosing {
 
     Keyframe::Ptr last_kf_ = nullptr;
     Keyframe::Ptr last_loop_kf_ = nullptr;
+    Keyframe::Ptr last_short_loop_kf_ = nullptr;
+    Keyframe::Ptr last_long_loop_kf_ = nullptr;
     Keyframe::Ptr last_attempt_kf_ = nullptr;
     Keyframe::Ptr cur_kf_ = nullptr;
     std::vector<Keyframe::Ptr> all_keyframes_;
