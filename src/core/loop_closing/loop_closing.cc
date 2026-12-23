@@ -1,4 +1,4 @@
-﻿//
+//
 // Created by xiang on 25-4-21.
 //
 
@@ -350,6 +350,7 @@ void LoopClosing::PoseOptimization() {
 
         optimizer_->AddEdge(e);
         edge_loops_.emplace_back(e);
+        LOG(INFO) << "loop edge add " << c.idx1_ << "->" << c.idx2_ << " score=" << c.ndt_score_;
     }
 
     if (optimizer_->GetEdges().empty()) {
@@ -381,6 +382,7 @@ void LoopClosing::PoseOptimization() {
         }
 
         if (!std::isfinite(e->Chi2()) || e->Chi2() > e->GetRobustKernel()->Delta()) {
+            LOG(INFO) << "loop edge outlier " << e->GetVertex(0)->GetId() << "->" << e->GetVertex(1)->GetId();
             e->SetLevel(1);
             rejected = true;
             cnt_outliers++;
