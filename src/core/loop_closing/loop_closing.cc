@@ -373,7 +373,12 @@ void LoopClosing::PoseOptimization() {
         e->SetVertex(0, optimizer_->GetVertex(c.idx1_));
         e->SetVertex(1, optimizer_->GetVertex(c.idx2_));
         e->SetMeasurement(c.Tij_);
-        e->SetInformation(info_loops_);
+        auto loop_info = info_loops_;
+        if (std::getenv("LIGHTNING_LONG_LOOP_WEIGHT") &&
+            static_cast<int64_t>(c.idx2_) - static_cast<int64_t>(c.idx1_) > 100) {
+            loop_info *= std::atof(std::getenv("LIGHTNING_LONG_LOOP_WEIGHT"));
+        }
+        e->SetInformation(loop_info);
 
         auto rk = std::make_shared<miao::RobustKernelCauchy>();
         rk->SetDelta(options_.rk_loop_th_);
