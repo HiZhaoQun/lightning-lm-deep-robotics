@@ -73,6 +73,17 @@ class LoopClosing {
     /// 优化位姿
     void PoseOptimization();
 
+    struct LoopEvent {
+        uint64_t start_query = 0;
+        uint64_t last_query = 0;
+        LoopCandidate best;
+        double quality = -1e9;
+    };
+    std::vector<LoopEvent> loop_events_;
+    double LoopQuality(const LoopCandidate& c) const;
+    void SelectLoopEvents(const std::vector<LoopCandidate>& verified,
+                          std::vector<LoopCandidate>& selected);
+
     Options options_;
 
     Keyframe::Ptr last_kf_ = nullptr;

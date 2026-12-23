@@ -124,11 +124,12 @@ void LoopClosing::DetectLoopCandidates() {
     auto& kfs_mapping = all_keyframes_;
     Keyframe::Ptr check_first = nullptr;
 
-    if (last_loop_kf_ && (cur_kf_->GetID() - last_loop_kf_->GetID()) <= options_.loop_kf_gap_) {
+    const bool events_mode = std::getenv("LIGHTNING_LOOP_EVENTS") != nullptr;
+    if (!events_mode && last_loop_kf_ && (cur_kf_->GetID() - last_loop_kf_->GetID()) <= options_.loop_kf_gap_) {
         LOG(INFO) << "skip because last loop kf: " << last_loop_kf_->GetID();
         return;
     }
-    if (last_attempt_kf_ && cur_kf_->GetID() - last_attempt_kf_->GetID() < options_.loop_retry_kf_gap_) {
+    if (!events_mode && last_attempt_kf_ && cur_kf_->GetID() - last_attempt_kf_->GetID() < options_.loop_retry_kf_gap_) {
         return;
     }
 
@@ -166,7 +167,8 @@ void LoopClosing::DetectLoopCandidates() {
 }
 
 void LoopClosing::ComputeLoopCandidates() {
-    if (candidates_.empty()) {
+    const bool events_mode = std::getenv("LIGHTNING_LOOP_EVENTS") != nullptr;
+    if (candidates_.empty() && !events_mode) {
         return;
     }
 
@@ -181,11 +183,69 @@ void LoopClosing::ComputeLoopCandidates() {
         }
     }
 
+    if (events_mode) {
+        std::vector<LoopCandidate> selected;
+        SelectLoopEvents(succ_candidates, selected);
+        succ_candidates.swap(selected);
+    }
+
     if (options_.verbose_) {
         LOG(INFO) << "success: " << succ_candidates.size() << "/" << candidates_.size();
     }
 
     candidates_.swap(succ_candidates);
+}
+
+double LoopClosing::LoopQuality(const LoopCandidate& c) const {
+    return c.overlap_ - 2.0 * c.median_ + 0.05 * std::min(2.0, std::max(0.0, c.ndt_score_));
+}
+
+void LoopClosing::SelectLoopEvents(const std::vector<LoopCandidate>& verified,
+                                   std::vector<LoopCandidate>& selected) {
+    const uint64_t cur = cur_kf_->GetID();
+    const int qwin = std::getenv("LIGHTNING_EVENT_QWIN") ? std::atoi(std::getenv("LIGHTNING_EVENT_QWIN")) : 18;
+    const int awin = std::getenv("LIGHTNING_EVENT_AWIN") ? std::atoi(std::getenv("LIGHTNING_EVENT_AWIN")) : 20;
+    for (const auto& c : verified) {
+        const double q = LoopQuality(c);
+        LoopEvent* hit = nullptr;
+        for (auto& ev : loop_events_) {
+            if (static_cast<int64_t>(cur) - static_cast<int64_t>(ev.start_query) > qwin) continue;
+            if (std::abs(static_cast<int64_t>(c.idx1_) - static_cast<int64_t>(ev.best.idx1_)) > awin) continue;
+            hit = &ev;
+            break;
+        }
+        if (hit) {
+            hit->last_query = cur;
+            if (q > hit->quality) {
+                hit->best = c;
+                hit->quality = q;
+            }
+        } else {
+            LoopEvent ev;
+            ev.start_query = cur;
+            ev.last_query = cur;
+            ev.best = c;
+            ev.quality = q;
+            loop_events_.emplace_back(ev);
+        }
+    }
+    std::vector<LoopEvent> alive;
+    for (auto& ev : loop_events_) {
+        if (static_cast<int64_t>(cur) - static_cast<int64_t>(ev.start_query) <= qwin) {
+            alive.emplace_back(ev);
+            continue;
+        }
+        LoopCandidate rep = ev.best;
+        const uint64_t q0 = rep.idx2_;
+        const SE3 rel = all_keyframes_.at(q0)->GetLIOPose().inverse() * cur_kf_->GetLIOPose();
+        rep.Tij_ = rep.Tij_ * rel;
+        rep.idx2_ = cur;
+        selected.emplace_back(rep);
+        LOG(INFO) << "loop event close: start=" << ev.start_query << " rep=" << rep.idx1_ << "->" << q0
+                  << " emit_at=" << cur << " quality=" << ev.quality << " overlap=" << rep.overlap_
+                  << " median=" << rep.median_ << " score=" << rep.ndt_score_;
+    }
+    loop_events_.swap(alive);
 }
 
 void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
@@ -285,6 +345,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
             const size_t inl = std::count_if(dists.begin(), dists.end(), [](float d) { return d <= 0.40f; });
             c.overlap_ = static_cast<double>(inl) / static_cast<double>(dists.size());
             const double med = dists[dists.size() / 2];
+            c.median_ = med;
             LOG(INFO) << "loop verify " << c.idx1_ << "->" << c.idx2_ << " overlap=" << c.overlap_
                       << " median=" << med << " score=" << c.ndt_score_;
             if (c.overlap_ < 0.55 || med > 0.25 || inl < 50) c.ndt_score_ = 0.0;

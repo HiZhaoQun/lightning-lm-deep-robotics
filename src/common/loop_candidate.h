@@ -22,6 +22,7 @@ struct LoopCandidate {
 
     double ndt_score_ = 0.0;
     double overlap_ = 0.0;
+    double median_ = 1e9;
 };
 
 }  // namespace lightning
