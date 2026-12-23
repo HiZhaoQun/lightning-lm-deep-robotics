@@ -124,11 +124,12 @@ void LoopClosing::DetectLoopCandidates() {
     auto& kfs_mapping = all_keyframes_;
     Keyframe::Ptr check_first = nullptr;
 
-    if (last_loop_kf_ && (cur_kf_->GetID() - last_loop_kf_->GetID()) <= options_.loop_kf_gap_) {
+    const bool hybrid = std::getenv("LIGHTNING_LOOP_HYBRID") != nullptr;
+    if (!hybrid && last_loop_kf_ && (cur_kf_->GetID() - last_loop_kf_->GetID()) <= options_.loop_kf_gap_) {
         LOG(INFO) << "skip because last loop kf: " << last_loop_kf_->GetID();
         return;
     }
-    if (last_attempt_kf_ && cur_kf_->GetID() - last_attempt_kf_->GetID() < options_.loop_retry_kf_gap_) {
+    if (!hybrid && last_attempt_kf_ && cur_kf_->GetID() - last_attempt_kf_->GetID() < options_.loop_retry_kf_gap_) {
         return;
     }
 
@@ -181,6 +182,36 @@ void LoopClosing::ComputeLoopCandidates() {
         }
     }
 
+    if (std::getenv("LIGHTNING_LOOP_HYBRID")) {
+        const int short_gap = std::getenv("LIGHTNING_SHORT_GAP") ? std::atoi(std::getenv("LIGHTNING_SHORT_GAP")) : 12;
+        const int long_gap = std::getenv("LIGHTNING_LONG_GAP") ? std::atoi(std::getenv("LIGHTNING_LONG_GAP")) : 5;
+        const uint64_t cur_id = cur_kf_->GetID();
+        std::vector<LoopCandidate> short_loops, long_loops;
+        for (const auto& c : succ_candidates) {
+            if (static_cast<int64_t>(c.idx2_) - static_cast<int64_t>(c.idx1_) > 100) long_loops.emplace_back(c);
+            else short_loops.emplace_back(c);
+        }
+        std::vector<LoopCandidate> selected;
+        const bool short_allowed = !last_short_loop_kf_ ||
+            (static_cast<int64_t>(cur_id) - static_cast<int64_t>(last_short_loop_kf_->GetID()) > short_gap);
+        if (short_allowed && !short_loops.empty()) {
+            // Keep the first verified short loop in detection order (same
+            // ordering semantics as baseline); the cooldown gives the sparse
+            // gap12-like sequence and prevents overlapping short windows.
+            selected.emplace_back(short_loops.front());
+        }
+        const bool long_allowed = !last_long_loop_kf_ ||
+            (static_cast<int64_t>(cur_id) - static_cast<int64_t>(last_long_loop_kf_->GetID()) > long_gap);
+        if (long_allowed) {
+            // Long revisits (upper loop) need a denser sequence than the main
+            // building short loops. Keep all verified long candidates.
+            for (const auto& c : long_loops) selected.emplace_back(c);
+        }
+        LOG(INFO) << "loop hybrid: q=" << cur_id << " short_in=" << short_loops.size()
+                  << " short_allowed=" << short_allowed << " long_in=" << long_loops.size()
+                  << " long_allowed=" << long_allowed << " selected=" << selected.size();
+        succ_candidates.swap(selected);
+    }
     if (options_.verbose_) {
         LOG(INFO) << "success: " << succ_candidates.size() << "/" << candidates_.size();
     }
@@ -401,7 +432,10 @@ void LoopClosing::PoseOptimization() {
     for (const auto& e : edge_loops_) {
         if (e->Level() == 0 && e->GetVertex(1)->GetId() == cur_kf_->GetID()) {
             last_loop_kf_ = cur_kf_;
-            break;
+            const int64_t anchor_gap = static_cast<int64_t>(cur_kf_->GetID()) -
+                                       static_cast<int64_t>(e->GetVertex(0)->GetId());
+            if (anchor_gap > 100) last_long_loop_kf_ = cur_kf_;
+            else last_short_loop_kf_ = cur_kf_;
         }
     }
 
