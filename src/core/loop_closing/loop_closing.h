@@ -11,6 +11,7 @@
 
 #include "core/graph/optimizer.h"
 #include "core/types/edge_se3.h"
+#include <map>
 
 namespace lightning {
 
@@ -54,6 +55,7 @@ class LoopClosing {
     /// 向回环中添加一个关键帧
     void AddKF(Keyframe::Ptr kf);
     void WaitUntilIdle() { kf_thread_.WaitUntilIdle(); }
+    void RefineGap5Surface();
 
     /// 如果检测到新地回环并发生了优化，则调用回调
     using LoopClosedCallback = std::function<void()>;
@@ -91,6 +93,7 @@ class LoopClosing {
 
     std::vector<std::shared_ptr<miao::VertexSE3>> kf_vert_;
     std::vector<std::shared_ptr<miao::EdgeSE3>> edge_loops_;
+    std::map<std::pair<int, int>, double> loop_quality_;
 
     LoopClosedCallback loop_cb_;
 };

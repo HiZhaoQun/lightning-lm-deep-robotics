@@ -18,6 +18,7 @@
 #include "core/types/edge_se3.h"
 #include "core/types/edge_se3_height_prior.h"
 #include "core/types/vertex_se3.h"
+#include "core/loop_closing/point_plane_ba.h"
 #include "io/yaml_io.h"
 
 namespace lightning {
@@ -184,6 +185,10 @@ void LoopClosing::ComputeLoopCandidates() {
     if (options_.verbose_) {
         LOG(INFO) << "success: " << succ_candidates.size() << "/" << candidates_.size();
     }
+    for (const auto& lc : succ_candidates) {
+        loop_quality_[{static_cast<int>(lc.idx1_), static_cast<int>(lc.idx2_)}] =
+            lc.overlap_ - 2.0 * lc.median_ + 0.05 * std::min(2.0, std::max(0.0, lc.ndt_score_));
+    }
 
     candidates_.swap(succ_candidates);
 }
@@ -285,6 +290,7 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
             const size_t inl = std::count_if(dists.begin(), dists.end(), [](float d) { return d <= 0.40f; });
             c.overlap_ = static_cast<double>(inl) / static_cast<double>(dists.size());
             const double med = dists[dists.size() / 2];
+            c.median_ = med;
             LOG(INFO) << "loop verify " << c.idx1_ << "->" << c.idx2_ << " overlap=" << c.overlap_
                       << " median=" << med << " score=" << c.ndt_score_;
             if (c.overlap_ < 0.55 || med > 0.25 || inl < 50) c.ndt_score_ = 0.0;
@@ -423,6 +429,103 @@ void LoopClosing::PoseOptimization() {
 
     // LOG(INFO) << "lc: cur kf " << cur_kf_->GetID() << ", opt: " << cur_kf_->GetOptPose().translation().transpose()
     //           << ", lio: " << cur_kf_->GetLIOPose().translation().transpose();
+}
+
+void LoopClosing::RefineGap5Surface() {
+    if (!std::getenv("LIGHTNING_GAP5_SURFACE")) return;
+    struct AcceptedLoop {
+        int anchor = -1;
+        int query = -1;
+        SE3 measurement;
+        double quality = 1.0;
+    };
+    std::vector<AcceptedLoop> active;
+    for (const auto& e : edge_loops_) {
+        if (!e || e->Level() != 0) continue;
+        AcceptedLoop a;
+        a.anchor = static_cast<int>(e->GetVertex(0)->GetId());
+        a.query = static_cast<int>(e->GetVertex(1)->GetId());
+        a.measurement = e->GetMeasurement();
+        auto it = loop_quality_.find({a.anchor, a.query});
+        if (it != loop_quality_.end()) a.quality = it->second;
+        active.emplace_back(a);
+    }
+    std::sort(active.begin(), active.end(), [](const AcceptedLoop& a, const AcceptedLoop& b) {
+        if (a.query != b.query) return a.query < b.query;
+        return a.anchor < b.anchor;
+    });
+    struct EventBest {
+        int start_query = -1;
+        int anchor = -1;
+        AcceptedLoop best;
+        double best_quality = -1e9;
+    };
+    std::vector<EventBest> events;
+    for (const auto& a : active) {
+        EventBest* hit = nullptr;
+        for (auto& ev : events) {
+            if (a.query - ev.start_query <= 18 && std::abs(a.anchor - ev.anchor) <= 20) {
+                hit = &ev;
+                break;
+            }
+        }
+        if (hit) {
+            if (a.quality > hit->best_quality) {
+                hit->best = a;
+                hit->best_quality = a.quality;
+                hit->anchor = a.anchor;
+            }
+        } else {
+            EventBest ev;
+            ev.start_query = a.query;
+            ev.anchor = a.anchor;
+            ev.best = a;
+            ev.best_quality = a.quality;
+            events.emplace_back(ev);
+        }
+    }
+    std::sort(events.begin(), events.end(), [](const EventBest& a, const EventBest& b) {
+        return a.best.query < b.best.query;
+    });
+    std::vector<loop_surface::RepLoop> reps;
+    for (const auto& ev : events) {
+        loop_surface::RepLoop r;
+        r.anchor = ev.best.anchor;
+        r.query = ev.best.query;
+        r.measurement = ev.best.measurement;
+        r.quality = ev.best_quality;
+        reps.emplace_back(r);
+        LOG(INFO) << "gap5 surface rep: " << r.anchor << "->" << r.query << " quality=" << r.quality;
+    }
+    LOG(INFO) << "gap5 surface: active=" << active.size() << " events=" << events.size() << " reps=" << reps.size();
+    if (reps.empty()) return;
+
+    const int checkpoint = std::getenv("LIGHTNING_SURFACE_CHECKPOINT")
+        ? std::max(1, std::atoi(std::getenv("LIGHTNING_SURFACE_CHECKPOINT"))) : 20;
+    const auto sync_poses = [this]() {
+        for (size_t i = 0; i < kf_vert_.size() && i < all_keyframes_.size(); ++i) {
+            kf_vert_[i]->SetEstimate(all_keyframes_[i]->GetOptPose());
+        }
+    };
+    for (size_t upto = checkpoint; upto < reps.size(); upto += checkpoint) {
+        std::vector<loop_surface::RepLoop> subset(reps.begin(), reps.begin() + upto);
+        const auto t0 = std::chrono::steady_clock::now();
+        auto res = loop_surface::Refine(all_keyframes_, subset, info_motion_, info_loops_);
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        LOG(INFO) << "gap5 surface checkpoint: reps=" << upto << " rounds=" << res.rounds
+                  << " pairs=" << res.pairs << " factors=" << res.factors
+                  << " changed=" << (res.changed ? "true" : "false") << " time=" << sec << "s";
+        sync_poses();
+        if (!res.changed) break;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    auto res = loop_surface::Refine(all_keyframes_, reps, info_motion_, info_loops_);
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    LOG(INFO) << "gap5 surface final: reps=" << reps.size() << " rounds=" << res.rounds
+              << " pairs=" << res.pairs << " factors=" << res.factors
+              << " changed=" << (res.changed ? "true" : "false") << " time=" << sec << "s";
+    sync_poses();
+    if (res.changed && loop_cb_) loop_cb_();
 }
 
 }  // namespace lightning
