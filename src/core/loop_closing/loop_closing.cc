@@ -89,6 +89,50 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
     // 检测回环候选
     DetectLoopCandidates();
 
+    if (std::getenv("LIGHTNING_LOOP_NMS")) {
+        std::vector<LoopCandidate> short_loops, long_loops;
+        for (const auto& c : succ_candidates) {
+            if (static_cast<int64_t>(c.idx2_) - static_cast<int64_t>(c.idx1_) > 100) long_loops.emplace_back(c);
+            else short_loops.emplace_back(c);
+        }
+        std::sort(short_loops.begin(), short_loops.end(), [](const LoopCandidate& a, const LoopCandidate& b) {
+            return a.overlap_ * std::max(0.01, a.ndt_score_) > b.overlap_ * std::max(0.01, b.ndt_score_);
+        });
+        std::vector<LoopCandidate> kept_short;
+        auto near = [](const LoopCandidate& a, const LoopCandidate& b) {
+            return std::abs(static_cast<int64_t>(a.idx1_) - static_cast<int64_t>(b.idx1_)) < 12 &&
+                   std::abs(static_cast<int64_t>(a.idx2_) - static_cast<int64_t>(b.idx2_)) < 12;
+        };
+        for (const auto& c : short_loops) {
+            bool ok = true;
+            for (const auto& p : short_loop_history_) if (near(c, p)) { ok = false; break; }
+            if (ok) for (const auto& p : kept_short) if (near(c, p)) { ok = false; break; }
+            if (ok) kept_short.emplace_back(c);
+        }
+        for (const auto& c : kept_short) short_loop_history_.emplace_back(c);
+        if (short_loop_history_.size() > 400) {
+            short_loop_history_.erase(short_loop_history_.begin(), short_loop_history_.end() - 400);
+        }
+        std::vector<LoopCandidate> kept_long;
+        auto same = [](const LoopCandidate& a, const LoopCandidate& b) {
+            return a.idx1_ == b.idx1_ && a.idx2_ == b.idx2_;
+        };
+        for (const auto& c : long_loops) {
+            bool dup = false;
+            for (const auto& p : long_loop_history_) if (same(c, p)) { dup = true; break; }
+            if (!dup) for (const auto& p : kept_long) if (same(c, p)) { dup = true; break; }
+            if (!dup) kept_long.emplace_back(c);
+        }
+        for (const auto& c : kept_long) long_loop_history_.emplace_back(c);
+        if (long_loop_history_.size() > 400) {
+            long_loop_history_.erase(long_loop_history_.begin(), long_loop_history_.end() - 400);
+        }
+        LOG(INFO) << "loop NMS: short_in=" << short_loops.size() << " short_kept=" << kept_short.size()
+                  << " long_in=" << long_loops.size() << " long_kept=" << kept_long.size();
+        std::vector<LoopCandidate> selected = kept_short;
+        selected.insert(selected.end(), kept_long.begin(), kept_long.end());
+        succ_candidates.swap(selected);
+    }
     if (options_.verbose_) {
         LOG(INFO) << "lc: get kf " << cur_kf_->GetID() << " candi: " << candidates_.size();
     }
