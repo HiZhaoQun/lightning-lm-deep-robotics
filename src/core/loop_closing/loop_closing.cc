@@ -1,4 +1,4 @@
-﻿//
+//
 // Created by xiang on 25-4-21.
 //
 
@@ -183,6 +183,40 @@ void LoopClosing::ComputeLoopCandidates() {
 
     if (options_.verbose_) {
         LOG(INFO) << "success: " << succ_candidates.size() << "/" << candidates_.size();
+    }
+    if (std::getenv("LIGHTNING_LOOP_CONSISTENCY")) {
+        std::vector<LoopCandidate> kept;
+        size_t rejected = 0;
+        for (const auto& c : succ_candidates) {
+            bool ok = true;
+            for (auto it = accepted_history_.rbegin(); it != accepted_history_.rend(); ++it) {
+                const auto& p = *it;
+                const int64_t dq = static_cast<int64_t>(c.idx2_) - static_cast<int64_t>(p.idx2_);
+                if (dq < 1 || dq > 15) continue;
+                const int64_t da = static_cast<int64_t>(c.idx1_) - static_cast<int64_t>(p.idx1_);
+                if (std::abs(da) > 10) continue;
+                const SE3 T_p1_c1 = all_keyframes_.at(p.idx1_)->GetLIOPose().inverse() *
+                                    all_keyframes_.at(c.idx1_)->GetLIOPose();
+                const SE3 T_p2_c2 = all_keyframes_.at(p.idx2_)->GetLIOPose().inverse() *
+                                    all_keyframes_.at(c.idx2_)->GetLIOPose();
+                const SE3 cycle = p.Tij_.inverse() * T_p1_c1 * c.Tij_ * T_p2_c2.inverse();
+                if (cycle.translation().norm() > 0.40 ||
+                    cycle.so3().log().norm() * 180.0 / M_PI > 2.5) {
+                    ok = false;
+                    LOG(INFO) << "loop consistency reject " << c.idx1_ << "->" << c.idx2_
+                              << " vs " << p.idx1_ << "->" << p.idx2_;
+                    break;
+                }
+            }
+            if (ok) kept.emplace_back(c);
+            else ++rejected;
+        }
+        LOG(INFO) << "loop consistency: kept=" << kept.size() << " rejected=" << rejected;
+        for (const auto& c : kept) accepted_history_.emplace_back(c);
+        if (accepted_history_.size() > 300) {
+            accepted_history_.erase(accepted_history_.begin(), accepted_history_.end() - 300);
+        }
+        succ_candidates.swap(kept);
     }
 
     candidates_.swap(succ_candidates);
