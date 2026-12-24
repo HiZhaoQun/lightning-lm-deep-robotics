@@ -131,18 +131,17 @@ class LoopClosing {
     int delayed_topk_ = 2;
     int delayed_anchor_radius_ = 10;
     bool delayed_include_ties_ = false;
-    double delayed_xframe_trans_ = 0.5;
-    double delayed_xframe_rot_deg_ = 5.0;
-    int delayed_xframe_min_queries_ = 3;
-    int delayed_xframe_topn_per_query_ = 5;
+    double delayed_chi2_max_ = 100000.0;  // loose sanity cap; chi2 stays diagnostic
     DelayedLoopQueue delayed_queue_;
     std::map<std::pair<int, int>, LoopCandidate> delayed_cache_;
     std::set<std::pair<int, int>> delayed_rejected_pairs_;
     int delayed_flag_ = 0;
     bool delayed_scan_pending_ = false;
+    int delayed_last_miss_kf_ = -1;      // last frame with NO high-score NDT candidate
+    bool delayed_detection_ran_ = false; // true only when Detect was not skipped
     bool delayed_pending_submit_ = false;
-    std::pair<int, int> delayed_submitted_pair_{-1, -1};
-    std::shared_ptr<miao::EdgeSE3> delayed_submitted_edge_ = nullptr;
+    std::vector<std::pair<int, int>> delayed_submitted_pairs_;
+    std::vector<std::shared_ptr<miao::EdgeSE3>> delayed_submitted_edges_;
 };
 
 }  // namespace lightning
