@@ -167,6 +167,8 @@ class LoopClosing {
     };
     std::vector<DelayedSubmissionGroup> delayed_submission_groups_;
     double final_loop_event_weight_ = 1.0;
+    bool online_event_normalization_ = true;  // false: pure queue (L01)
+    bool final_global_enabled_ = true;         // false: no final global (L01)
     bool final_global_done_ = false;
 };
 

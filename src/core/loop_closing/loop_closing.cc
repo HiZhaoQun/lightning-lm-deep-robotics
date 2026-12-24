@@ -80,6 +80,12 @@ void LoopClosing::Init(const std::string yaml_path) {
     if (const char* v = std::getenv("LIGHTNING_FINAL_LOOP_EVENT_WEIGHT")) {
         final_loop_event_weight_ = std::max(0.0, std::atof(v));
     }
+    if (const char* v = std::getenv("LIGHTNING_ONLINE_EVENT_NORM")) {
+        online_event_normalization_ = std::atoi(v) > 0;
+    }
+    if (const char* v = std::getenv("LIGHTNING_FINAL_GLOBAL")) {
+        final_global_enabled_ = std::atoi(v) > 0;
+    }
     ndt_yaw_offsets_.clear();
     if (const char* v = std::getenv("LIGHTNING_NDT_YAW_OFFSETS")) {
         std::stringstream ss(v);
@@ -118,6 +124,8 @@ void LoopClosing::Init(const std::string yaml_path) {
                   << " retry_gap_after_no_high_score=" << options_.loop_retry_kf_gap_
                   << " near_xy_m=" << near_xy_m_
                   << " near_history_loop_window_kf=" << near_history_loop_window_kf_
+                  << " online_event_normalization=" << online_event_normalization_
+                  << " final_global_enabled=" << final_global_enabled_
                   << " final_loop_event_weight=" << final_loop_event_weight_;
     }
 
@@ -508,13 +516,19 @@ void LoopClosing::ComputeLoopCandidates() {
             delayed_submitted_pairs_.emplace_back(static_cast<int>(c.idx1_), static_cast<int>(c.idx2_));
         }
         delayed_scan_pending_ = false;
+        const double online_event_weight =
+            online_event_normalization_
+                ? (final_loop_event_weight_ > 0.0 ? final_loop_event_weight_ : 1.0)
+                : 1.0;
+        const double per_edge_info_weight =
+            online_event_normalization_
+                ? (online_event_weight / static_cast<double>(accepted.size()))
+                : 1.0;
         LOG(INFO) << "delayed SUBMIT " << accepted.size() << " dense candidates at submission_kf="
                   << cur_kf_->GetID() << " queue_size=" << delayed_queue_.Size()
-                  << " online_event_weight="
-                  << (final_loop_event_weight_ > 0.0 ? final_loop_event_weight_ : 1.0)
-                  << " per_edge_info_weight="
-                  << ((final_loop_event_weight_ > 0.0 ? final_loop_event_weight_ : 1.0) /
-                      static_cast<double>(accepted.size()))
+                  << " online_event_norm=" << online_event_normalization_
+                  << " online_event_weight=" << online_event_weight
+                  << " per_edge_info_weight=" << per_edge_info_weight
                   << " (queue kept pending backend Cauchy/outlier)";
         candidates_.swap(accepted);
         return;
@@ -734,7 +748,9 @@ void LoopClosing::PoseOptimization() {
     const double configured_event_weight =
         final_loop_event_weight_ > 0.0 ? final_loop_event_weight_ : 1.0;
     const double online_edge_weight =
-        delayed_event_submit ? (configured_event_weight / static_cast<double>(candidates_.size())) : 1.0;
+        (delayed_event_submit && online_event_normalization_)
+            ? (configured_event_weight / static_cast<double>(candidates_.size()))
+            : 1.0;
     for (auto& c : candidates_) {
         auto e = std::make_shared<miao::EdgeSE3>();
         e->SetVertex(0, optimizer_->GetVertex(c.idx1_));
@@ -898,6 +914,11 @@ void LoopClosing::PoseOptimization() {
 }
 
 void LoopClosing::RunFinalGlobalOptimization() {
+    if (!final_global_enabled_) {
+        LOG(INFO) << "FINAL_GLOBAL skipped: disabled by LIGHTNING_FINAL_GLOBAL=0";
+        final_global_done_ = true;
+        return;
+    }
     if (!delayed_loop_enabled_ || final_global_done_) return;
     if (delayed_submission_groups_.empty() || edge_loops_.empty()) {
         LOG(INFO) << "FINAL_GLOBAL skipped: delayed=" << delayed_loop_enabled_
