@@ -667,8 +667,16 @@ void LoopClosing::PoseOptimization() {
     const bool delayed_pending_this = delayed_loop_enabled_ && delayed_pending_submit_;
     int delayed_accepted_count = 0;
     if (delayed_pending_this) {
-        for (const auto& e : delayed_submitted_edges_) {
-            if (e && e->Level() == 0) ++delayed_accepted_count;
+        for (size_t i = 0; i < delayed_submitted_edges_.size(); ++i) {
+            const auto& e = delayed_submitted_edges_[i];
+            const bool active = e && e->Level() == 0;
+            if (active) ++delayed_accepted_count;
+            const int a = i < delayed_submitted_pairs_.size() ? delayed_submitted_pairs_[i].first : -1;
+            const int q = i < delayed_submitted_pairs_.size() ? delayed_submitted_pairs_[i].second : -1;
+            LOG(INFO) << "delayed BACKEND " << (active ? "ACCEPT_EDGE" : "REJECT_EDGE")
+                      << " a=" << a << " q=" << q
+                      << " submission_kf=" << cur_kf_->GetID()
+                      << " level=" << (e ? e->Level() : -1);
         }
     }
     const bool delayed_backend_accepted = delayed_pending_this && delayed_accepted_count > 0;
