@@ -82,7 +82,7 @@ class LoopClosing {
                                                       const std::vector<double>& yaw_deg_list);
     std::vector<LoopCandidate> EvaluateQueryYaw(const std::vector<LoopCandidate>& cands,
                                                 int query_id, double& chosen_yaw_deg);
-    bool PassNearXyGate(int anchor_id, int query_id) const;
+    bool HasNearHistoryFrame(int query_id) const;
 
     // One entry per triggered frame: the frame ID and ALL of its high-score
     // NDT anchors.  The frame and its anchors are pushed and evicted together.
@@ -147,8 +147,8 @@ class LoopClosing {
     bool delayed_include_ties_ = false;
     double delayed_chi2_max_ = 100000.0;  // loose sanity cap; chi2 stays diagnostic
     std::vector<double> ndt_yaw_offsets_{-10.0, 0.0, 10.0};  // query-level yaw candidates (deg)
-    double near_xy_m_ = 10.0;                  // pre-NDT XY-near gate (LIOPose XY, metres)
-    int delayed_loop_cooldown_kf_ = 100;       // skip detection after accepted loop
+    double near_xy_m_ = 10.0;                  // "near historical frame" XY radius (LIOPose XY, m)
+    int near_history_loop_window_kf_ = 50;     // skip only if recent loop is within this window
     DelayedLoopQueue delayed_queue_;
     std::map<std::pair<int, int>, LoopCandidate> delayed_cache_;
     std::set<std::pair<int, int>> delayed_rejected_pairs_;

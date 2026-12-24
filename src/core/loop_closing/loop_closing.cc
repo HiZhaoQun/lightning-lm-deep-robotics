@@ -94,7 +94,7 @@ void LoopClosing::Init(const std::string yaml_path) {
     if (ndt_yaw_offsets_.empty()) ndt_yaw_offsets_.push_back(0.0);
     if (const char* v = std::getenv("LIGHTNING_NEAR_XY_M")) near_xy_m_ = std::max(0.0, std::atof(v));
     if (const char* v = std::getenv("LIGHTNING_LOOP_COOLDOWN_KF")) {
-        delayed_loop_cooldown_kf_ = std::max(0, std::atoi(v));
+        near_history_loop_window_kf_ = std::max(0, std::atoi(v));
     }
     {
         std::stringstream yaw_ss;
@@ -115,7 +115,7 @@ void LoopClosing::Init(const std::string yaml_path) {
                   << " (chi2 diagnostic sanity cap only; 0 disables cap)"
                   << " retry_gap_after_no_high_score=" << options_.loop_retry_kf_gap_
                   << " near_xy_m=" << near_xy_m_
-                  << " loop_cooldown_kf=" << delayed_loop_cooldown_kf_
+                  << " near_history_loop_window_kf=" << near_history_loop_window_kf_
                   << " final_loop_event_weight=" << final_loop_event_weight_;
     }
 
@@ -171,12 +171,25 @@ void LoopClosing::DetectLoopCandidates() {
         // Delayed mode: a high-score NDT frame counts as a loop detection and
         // does NOT enter the retry gap.  Only after a frame with NO high-score
         // candidate do subsequent frames skip detection for loop_retry_kf_gap.
-        const int accepted_cooldown = std::max(options_.loop_kf_gap_, delayed_loop_cooldown_kf_);
-        if (last_loop_kf_ && (cur_kf_->GetID() - last_loop_kf_->GetID()) <= accepted_cooldown) {
-            LOG(INFO) << "delayed DETECT_SKIP reason=cooldown_after_accepted_loop last_loop_kf="
-                      << last_loop_kf_->GetID() << " loop_kf_gap=" << options_.loop_kf_gap_
-                      << " cooldown_kf=" << delayed_loop_cooldown_kf_;
+        if (last_loop_kf_ && (cur_kf_->GetID() - last_loop_kf_->GetID()) <= options_.loop_kf_gap_) {
+            LOG(INFO) << "delayed DETECT_SKIP reason=after_accepted_loop last_loop_kf="
+                      << last_loop_kf_->GetID() << " loop_kf_gap=" << options_.loop_kf_gap_;
             return;
+        }
+        // User rule: if we are still within near_xy_m of a historical loop-
+        // eligible keyframe and an accepted loop happened within the last
+        // near_history_loop_window_kf_ frames, we are still in the local
+        // correction window -> skip this detection/NDT.
+        if (last_loop_kf_ &&
+            (cur_kf_->GetID() - last_loop_kf_->GetID()) <= near_history_loop_window_kf_) {
+            if (HasNearHistoryFrame(static_cast<int>(cur_kf_->GetID()))) {
+                LOG(INFO) << "delayed DETECT_SKIP reason=near_history_loop_window last_loop_kf="
+                          << last_loop_kf_->GetID() << " diff="
+                          << (cur_kf_->GetID() - last_loop_kf_->GetID())
+                          << " near_xy_m=" << near_xy_m_
+                          << " window_kf=" << near_history_loop_window_kf_;
+                return;
+            }
         }
         if (delayed_last_miss_kf_ >= 0 &&
             (cur_kf_->GetID() - delayed_last_miss_kf_) < options_.loop_retry_kf_gap_) {
@@ -197,7 +210,6 @@ void LoopClosing::DetectLoopCandidates() {
         }
     }
 
-    int xy_near_skipped = 0;
     for (auto kf : kfs_mapping) {
         if (check_first != nullptr && abs(int(kf->GetID() - check_first->GetID())) <= options_.min_id_interval_) {
             // 同条轨迹内，跳过一定的ID区间
@@ -214,22 +226,12 @@ void LoopClosing::DetectLoopCandidates() {
         double range_th = options_.max_range_;
 
         if (t2d < range_th) {
-            check_first = kf;
-            if (!PassNearXyGate(static_cast<int>(kf->GetID()), static_cast<int>(cur_kf_->GetID()))) {
-                ++xy_near_skipped;
-                continue;
-            }
             LoopCandidate c(kf->GetID(), cur_kf_->GetID());
             c.Tij_ = kf->GetLIOPose().inverse() * cur_kf_->GetLIOPose();
 
             candidates_.emplace_back(c);
+            check_first = kf;
         }
-    }
-
-    if (delayed_loop_enabled_) {
-        LOG(INFO) << "delayed XY_GATE near_xy_m=" << near_xy_m_
-                  << " candidates=" << candidates_.size()
-                  << " skipped_far=" << xy_near_skipped;
     }
 
     if (!candidates_.empty() && !delayed_loop_enabled_) {
@@ -363,7 +365,6 @@ bool LoopClosing::RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored
     int score_pass = 0;
     int chi2_cap_filtered = 0;
     int rejected_skipped = 0;
-    int xy_gate_skipped = 0;
     for (const auto& ev : delayed_queue_.frames) {
         const int q = ev.query_id;
         const double chosen_yaw_deg = ev.best_yaw_deg;
@@ -371,10 +372,6 @@ bool LoopClosing::RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored
             for (int a = rg.first; a <= rg.second; ++a) {
                 if (a < 0 || a >= q) continue;
                 if (q - a < options_.closest_id_th_) continue;
-                if (!PassNearXyGate(a, q)) {
-                    ++xy_gate_skipped;
-                    continue;
-                }
                 const auto key = std::make_pair(a, q);
                 if (delayed_rejected_pairs_.count(key)) {
                     ++rejected_skipped;
@@ -417,7 +414,6 @@ bool LoopClosing::RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored
               << " submitted=" << accepted.size()
               << " chi2_cap_filtered=" << chi2_cap_filtered
               << " rejected_pair_skips=" << rejected_skipped
-              << " xy_gate_skipped=" << xy_gate_skipped
               << " chi2_max=" << delayed_chi2_max_
               << " (diagnostic only; all score>0.6 dense candidates submitted subject to loose cap)";
     return !accepted.empty();
@@ -526,17 +522,20 @@ void LoopClosing::ComputeLoopCandidates() {
     candidates_.clear();
 }
 
-bool LoopClosing::PassNearXyGate(int anchor_id, int query_id) const {
-    if (near_xy_m_ <= 0.0) return true;
-    if (anchor_id < 0 || query_id < 0 ||
-        anchor_id >= static_cast<int>(all_keyframes_.size()) ||
-        query_id >= static_cast<int>(all_keyframes_.size())) {
-        return false;
-    }
-    const auto& ka = all_keyframes_[anchor_id];
+bool LoopClosing::HasNearHistoryFrame(int query_id) const {
+    if (near_xy_m_ <= 0.0) return false;
+    if (query_id < 0 || query_id >= static_cast<int>(all_keyframes_.size())) return false;
     const auto& kq = all_keyframes_[query_id];
-    const Vec3d dt = ka->GetLIOPose().translation() - kq->GetLIOPose().translation();
-    return dt.head<2>().norm() <= near_xy_m_;
+    const Vec3d q_pos = kq->GetLIOPose().translation();
+    for (const auto& kf : all_keyframes_) {
+        const int kid = static_cast<int>(kf->GetID());
+        // "Historical" means old enough to be a loop candidate (same age gate
+        // as DetectLoopCandidates); recent trajectory neighbours do not count.
+        if (query_id - kid < options_.closest_id_th_) continue;
+        const Vec3d dt = kf->GetLIOPose().translation() - q_pos;
+        if (dt.head<2>().norm() <= near_xy_m_) return true;
+    }
+    return false;
 }
 
 std::vector<LoopCandidate> LoopClosing::ComputeForCandidateYaws(
