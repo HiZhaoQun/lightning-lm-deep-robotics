@@ -12,6 +12,10 @@
 #include "core/graph/optimizer.h"
 #include "core/types/edge_se3.h"
 
+#include <deque>
+#include <map>
+#include <utility>
+
 namespace lightning {
 
 /**
@@ -70,6 +74,15 @@ class LoopClosing {
     /// 计算单个回环候选
     void ComputeForCandidate(LoopCandidate& c);
 
+    struct DelayedTrigger {
+        int query_id = -1;
+        std::vector<int> high_score_anchors;
+    };
+
+    void UpdateDelayedFlag();
+    bool RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored,
+                               std::vector<LoopCandidate>& accepted);
+
     /// 优化位姿
     void PoseOptimization();
 
@@ -93,6 +106,20 @@ class LoopClosing {
     std::vector<std::shared_ptr<miao::EdgeSE3>> edge_loops_;
 
     LoopClosedCallback loop_cb_;
+
+    // Delayed-loop confirmation state (enabled by LIGHTNING_DELAYED_LOOP=1)
+    bool delayed_loop_enabled_ = false;
+    int delayed_queue_len_ = 5;
+    int delayed_flag_span_ = 16;
+    int delayed_topk_ = 2;
+    int delayed_anchor_radius_ = 10;
+    bool delayed_include_ties_ = false;
+    double delayed_accept_trans_ = 1.0;
+    double delayed_accept_rot_deg_ = 10.0;
+    std::deque<DelayedTrigger> delayed_queue_;
+    std::map<std::pair<int, int>, LoopCandidate> delayed_cache_;
+    int delayed_flag_ = 0;
+    bool delayed_scan_pending_ = false;
 };
 
 }  // namespace lightning
