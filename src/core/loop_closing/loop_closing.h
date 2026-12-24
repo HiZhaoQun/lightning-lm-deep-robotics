@@ -59,6 +59,9 @@ class LoopClosing {
     /// 向回环中添加一个关键帧
     void AddKF(Keyframe::Ptr kf);
     void WaitUntilIdle() { kf_thread_.WaitUntilIdle(); }
+    /// Final batch robust optimization over all keyframes + all submitted loops
+    /// with event-level weight normalisation (called once before SaveMap).
+    void RunFinalGlobalOptimization();
 
     /// 如果检测到新地回环并发生了优化，则调用回调
     using LoopClosedCallback = std::function<void()>;
@@ -142,6 +145,15 @@ class LoopClosing {
     bool delayed_pending_submit_ = false;
     std::vector<std::pair<int, int>> delayed_submitted_pairs_;
     std::vector<std::shared_ptr<miao::EdgeSE3>> delayed_submitted_edges_;
+
+    struct DelayedSubmissionGroup {
+        int submission_kf = -1;
+        std::vector<std::shared_ptr<miao::EdgeSE3>> edges;
+        std::vector<std::pair<int, int>> pairs;
+    };
+    std::vector<DelayedSubmissionGroup> delayed_submission_groups_;
+    double final_loop_event_weight_ = 1.0;
+    bool final_global_done_ = false;
 };
 
 }  // namespace lightning

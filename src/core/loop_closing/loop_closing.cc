@@ -77,6 +77,9 @@ void LoopClosing::Init(const std::string yaml_path) {
     if (const char* v = std::getenv("LIGHTNING_DELAYED_ANCHOR_RADIUS")) delayed_anchor_radius_ = std::max(0, std::atoi(v));
     if (const char* v = std::getenv("LIGHTNING_DELAYED_INCLUDE_TIES")) delayed_include_ties_ = std::atoi(v) > 0;
     if (const char* v = std::getenv("LIGHTNING_DELAYED_CHI2_MAX")) delayed_chi2_max_ = std::max(0.0, std::atof(v));
+    if (const char* v = std::getenv("LIGHTNING_FINAL_LOOP_EVENT_WEIGHT")) {
+        final_loop_event_weight_ = std::max(0.0, std::atof(v));
+    }
     delayed_last_miss_kf_ = -1;
     delayed_detection_ran_ = false;
     delayed_queue_.capacity = delayed_queue_len_;
@@ -87,7 +90,8 @@ void LoopClosing::Init(const std::string yaml_path) {
                   << " anchor_radius=" << delayed_anchor_radius_
                   << " chi2_max=" << delayed_chi2_max_
                   << " (chi2 diagnostic sanity cap only; 0 disables cap)"
-                  << " retry_gap_after_no_high_score=" << options_.loop_retry_kf_gap_;
+                  << " retry_gap_after_no_high_score=" << options_.loop_retry_kf_gap_
+                  << " final_loop_event_weight=" << final_loop_event_weight_;
     }
 
     if (options_.online_mode_) {
@@ -720,6 +724,14 @@ void LoopClosing::PoseOptimization() {
                 if (pair.first >= 0 && pair.second >= 0) delayed_rejected_pairs_.insert(pair);
             }
         }
+        // Keep every submitted event (accepted and rejected) for the final
+        // global optimization; per-event weight normalisation uses this group
+        // size, so no single dense event can dominate the whole graph.
+        DelayedSubmissionGroup grp;
+        grp.submission_kf = cur_kf_->GetID();
+        grp.edges = delayed_submitted_edges_;
+        grp.pairs = delayed_submitted_pairs_;
+        delayed_submission_groups_.push_back(std::move(grp));
         delayed_pending_submit_ = false;
         delayed_submitted_pairs_.clear();
         delayed_submitted_edges_.clear();
@@ -743,6 +755,126 @@ void LoopClosing::PoseOptimization() {
 
     // LOG(INFO) << "lc: cur kf " << cur_kf_->GetID() << ", opt: " << cur_kf_->GetOptPose().translation().transpose()
     //           << ", lio: " << cur_kf_->GetLIOPose().translation().transpose();
+}
+
+void LoopClosing::RunFinalGlobalOptimization() {
+    if (!delayed_loop_enabled_ || final_global_done_) return;
+    if (delayed_submission_groups_.empty() || edge_loops_.empty()) {
+        LOG(INFO) << "FINAL_GLOBAL skipped: delayed=" << delayed_loop_enabled_
+                  << " groups=" << delayed_submission_groups_.size()
+                  << " loop_edges=" << edge_loops_.size();
+        final_global_done_ = true;
+        return;
+    }
+    const double event_weight = final_loop_event_weight_ > 0.0 ? final_loop_event_weight_ : 1.0;
+    LOG(INFO) << "FINAL_GLOBAL begin: kfs=" << kf_vert_.size() << "/" << all_keyframes_.size()
+              << " loop_edges=" << edge_loops_.size()
+              << " submission_groups=" << delayed_submission_groups_.size()
+              << " event_weight=" << event_weight;
+
+    // Every submitted event gets the SAME total loop weight, independent of
+    // how many dense candidates it submitted.  This matches the verified
+    // "all loops are correct" assumption: repeated dense constraints are
+    // correlated, so 205 edges from one event must not be 205x stronger than
+    // 5 edges from another event.
+    std::map<const miao::EdgeSE3*, double> edge_weight;
+    size_t grouped_edges = 0;
+    for (const auto& g : delayed_submission_groups_) {
+        if (g.edges.empty()) continue;
+        const double per_edge = event_weight / static_cast<double>(g.edges.size());
+        for (const auto& e : g.edges) {
+            if (e) {
+                edge_weight[e.get()] = per_edge;
+                ++grouped_edges;
+            }
+        }
+        LOG(INFO) << "FINAL_GLOBAL group sub_kf=" << g.submission_kf
+                  << " edges=" << g.edges.size() << " weight_per_edge=" << per_edge
+                  << " event_total=" << event_weight;
+    }
+    const double fallback_weight = event_weight / std::max<size_t>(1, edge_loops_.size());
+    size_t ungrouped_edges = 0;
+    for (const auto& e : edge_loops_) {
+        if (!edge_weight.count(e.get())) {
+            edge_weight[e.get()] = fallback_weight;
+            ++ungrouped_edges;
+        }
+    }
+    LOG(INFO) << "FINAL_GLOBAL grouped_edges=" << grouped_edges
+              << " ungrouped_edges=" << ungrouped_edges
+              << " total_loop_weight=" << event_weight * delayed_submission_groups_.size()
+              << " fallback_weight=" << fallback_weight;
+
+    auto prepare_edges = [&]() {
+        for (const auto& e : edge_loops_) {
+            auto it = edge_weight.find(e.get());
+            const double w = it == edge_weight.end() ? fallback_weight : it->second;
+            e->SetLevel(0);  // all correct loops are re-included, including previously outliered
+            e->SetInformation(info_loops_ * w);
+        }
+    };
+    auto set_robust = [&](double delta) {
+        for (const auto& e : edge_loops_) {
+            auto rk = std::make_shared<miao::RobustKernelCauchy>();
+            rk->SetDelta(delta);
+            e->SetRobustKernel(rk);
+        }
+    };
+    const std::vector<std::pair<double, int>> stages = {
+        {50.0, 30},
+        {10.0, 30},
+        {options_.rk_loop_th_, 50},
+    };
+    auto run_pass = [&](const std::string& init_name) -> std::pair<double, double> {
+        double last_chi2 = 0.0;
+        double last_robust = 0.0;
+        for (const auto& st : stages) {
+            set_robust(st.first);
+            optimizer_->InitializeOptimization();
+            const int ret = optimizer_->Optimize(st.second);
+            last_chi2 = optimizer_->ActiveChi2();
+            last_robust = optimizer_->ActiveRobustChi2();
+            LOG(INFO) << "FINAL_GLOBAL pass=" << init_name << " delta=" << st.first
+                      << " iters=" << st.second << " ret=" << ret
+                      << " chi2=" << last_chi2 << " robust_chi2=" << last_robust;
+        }
+        return {last_robust, last_chi2};
+    };
+
+    // Candidate A: start from the final online (incrementally optimized) poses.
+    prepare_edges();
+    const auto cost_current = run_pass("current");
+    std::vector<SE3> est_current;
+    est_current.reserve(kf_vert_.size());
+    for (const auto& v : kf_vert_) est_current.push_back(v->Estimate());
+
+    // Candidate B: start from the raw LIO odometry poses.  This is a second
+    // basin for the global batch solve, not a forced mapping / hard-coded ROI.
+    prepare_edges();
+    for (auto& v : kf_vert_) {
+        v->SetEstimate(all_keyframes_.at(v->GetId())->GetLIOPose());
+    }
+    const auto cost_lio = run_pass("lio");
+    std::vector<SE3> est_lio;
+    est_lio.reserve(kf_vert_.size());
+    for (const auto& v : kf_vert_) est_lio.push_back(v->Estimate());
+
+    const bool choose_lio = cost_lio.first < cost_current.first;
+    const auto& chosen = choose_lio ? est_lio : est_current;
+    for (size_t i = 0; i < kf_vert_.size(); ++i) {
+        auto& v = kf_vert_[i];
+        v->SetEstimate(chosen[i]);
+        all_keyframes_.at(v->GetId())->SetOptPose(chosen[i]);
+    }
+    if (loop_cb_) loop_cb_();
+    final_global_done_ = true;
+    LOG(INFO) << "FINAL_GLOBAL done choose=" << (choose_lio ? "lio" : "current")
+              << " robust_chi2=" << (choose_lio ? cost_lio.first : cost_current.first)
+              << " chi2=" << (choose_lio ? cost_lio.second : cost_current.second)
+              << " kfs=" << kf_vert_.size() << " loop_edges=" << edge_loops_.size()
+              << " groups=" << delayed_submission_groups_.size()
+              << " event_weight=" << event_weight
+              << " note=all loops re-included; robust reweighting only, no outlier deletion";
 }
 
 }  // namespace lightning

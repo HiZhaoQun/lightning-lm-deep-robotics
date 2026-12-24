@@ -212,6 +212,15 @@ bool SlamSystem::SaveMap(const std::string& path) {
         }
     }
 
+    // Final delayed-loop stage: re-include all submitted loops with event-level
+    // weight normalisation and run a multi-init global Cauchy-robust batch
+    // optimization before the map (poses, global.pcd, localization index, grid)
+    // is generated.
+    if (lc_) {
+        LOG(INFO) << "RunFinalGlobalOptimization before SaveMap";
+        lc_->RunFinalGlobalOptimization();
+    }
+
     // auto global_map_no_loop = lio_->GetGlobalMap(true);
     auto global_map = lio_->GetGlobalMap(!options_.with_loop_closing_);
     if (!global_map || global_map->empty()) return false;
