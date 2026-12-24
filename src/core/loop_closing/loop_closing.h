@@ -14,6 +14,7 @@
 
 #include <deque>
 #include <map>
+#include <set>
 #include <utility>
 
 namespace lightning {
@@ -95,6 +96,7 @@ class LoopClosing {
     };
 
     void UpdateDelayedFlag();
+    void PruneDelayedCache();
     bool RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored,
                                std::vector<LoopCandidate>& accepted);
 
@@ -129,11 +131,18 @@ class LoopClosing {
     int delayed_topk_ = 2;
     int delayed_anchor_radius_ = 10;
     bool delayed_include_ties_ = false;
+    double delayed_xframe_trans_ = 0.5;
+    double delayed_xframe_rot_deg_ = 5.0;
+    int delayed_xframe_min_queries_ = 3;
+    int delayed_xframe_topn_per_query_ = 5;
     DelayedLoopQueue delayed_queue_;
     std::map<std::pair<int, int>, LoopCandidate> delayed_cache_;
+    std::set<std::pair<int, int>> delayed_rejected_pairs_;
     int delayed_flag_ = 0;
     bool delayed_scan_pending_ = false;
-    bool delayed_preaccepted_ = false;
+    bool delayed_pending_submit_ = false;
+    std::pair<int, int> delayed_submitted_pair_{-1, -1};
+    std::shared_ptr<miao::EdgeSE3> delayed_submitted_edge_ = nullptr;
 };
 
 }  // namespace lightning

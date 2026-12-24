@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <deque>
+#include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -74,13 +76,19 @@ void LoopClosing::Init(const std::string yaml_path) {
     if (const char* v = std::getenv("LIGHTNING_DELAYED_TOPK")) delayed_topk_ = std::max(1, std::atoi(v));
     if (const char* v = std::getenv("LIGHTNING_DELAYED_ANCHOR_RADIUS")) delayed_anchor_radius_ = std::max(0, std::atoi(v));
     if (const char* v = std::getenv("LIGHTNING_DELAYED_INCLUDE_TIES")) delayed_include_ties_ = std::atoi(v) > 0;
+    if (const char* v = std::getenv("LIGHTNING_DELAYED_XFRAME_TRANS")) delayed_xframe_trans_ = std::max(0.0, std::atof(v));
+    if (const char* v = std::getenv("LIGHTNING_DELAYED_XFRAME_ROT_DEG")) delayed_xframe_rot_deg_ = std::max(0.0, std::atof(v));
+    if (const char* v = std::getenv("LIGHTNING_DELAYED_XFRAME_TOPN")) delayed_xframe_topn_per_query_ = std::max(1, std::atoi(v));
+    delayed_xframe_min_queries_ = 3;
     delayed_queue_.capacity = delayed_queue_len_;
     if (delayed_loop_enabled_) {
         LOG(INFO) << "delayed loop enabled: queue_len=" << delayed_queue_len_
                   << " flag_span=" << delayed_flag_span_ << " topk=" << delayed_topk_
                   << " include_ties=" << delayed_include_ties_
                   << " anchor_radius=" << delayed_anchor_radius_
-                  << " residual_gate=chi2<=rk_loop_th";
+                  << " xframe_trans=" << delayed_xframe_trans_
+                  << " xframe_rot_deg=" << delayed_xframe_rot_deg_
+                  << " xframe_min_queries=3 xframe_topn_per_query=" << delayed_xframe_topn_per_query_;
     }
 
     if (options_.online_mode_) {
@@ -185,11 +193,41 @@ void LoopClosing::UpdateDelayedFlag() {
               << " tail=" << tail << " span=" << span << " flag=" << delayed_flag_;
 }
 
+void LoopClosing::PruneDelayedCache() {
+    std::set<int> live_queries;
+    for (const auto& frame : delayed_queue_.frames) live_queries.insert(frame.query_id);
+    for (auto it = delayed_cache_.begin(); it != delayed_cache_.end();) {
+        if (!live_queries.count(it->first.second)) {
+            it = delayed_cache_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = delayed_rejected_pairs_.begin(); it != delayed_rejected_pairs_.end();) {
+        if (!live_queries.count(it->second)) {
+            it = delayed_rejected_pairs_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    LOG(INFO) << "delayed cache pruned: live_queries=" << live_queries.size()
+              << " cache_entries=" << delayed_cache_.size()
+              << " rejected_pairs=" << delayed_rejected_pairs_.size();
+}
+
 bool LoopClosing::RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored,
                                         std::vector<LoopCandidate>& accepted) {
-    (void)scored;  // cached trigger-query results are reused through delayed_cache_
+    (void)scored;  // trigger-query scores are reused through delayed_cache_
+    struct DenseEval {
+        LoopCandidate candidate;
+        double chi2 = 0.0;
+        double res_t = 0.0;
+        double res_r_deg = 0.0;
+    };
+
     // Every high-score anchor from the trigger queue contributes one vote to its
-    // ID/10 bin.  Repeated anchors within one query are counted once.
+    // ID/10 bin.  Repeated anchors within one query are counted once.  All
+    // anchors of an in-queue frame participate; they leave when the frame leaves.
     std::map<int, int> bin_votes;
     std::vector<int> anchor_list;
     for (const auto& ev : delayed_queue_.frames) {
@@ -220,7 +258,7 @@ bool LoopClosing::RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored
         return x.bin < y.bin;
     });
     const int k = std::min(delayed_topk_, static_cast<int>(ranked.size()));
-    int cutoff = ranked[k - 1].votes;
+    const int cutoff = ranked[k - 1].votes;
     std::vector<int> top_bins;
     if (delayed_include_ties_) {
         for (const auto& rb : ranked) {
@@ -260,16 +298,22 @@ bool LoopClosing::RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored
               << " votes=" << bin_votes.size() << " top_bins=" << bin_ss.str()
               << " ranges=" << range_ss.str() << " anchors=" << anchor_ss.str();
 
-    // Reuse scores already computed for trigger queries, otherwise run the
-    // standard single-pair NDT registration on the dense frame.
+    // Evaluate dense pairs.  Pre-optimization chi2 is DIAGNOSTIC ONLY here; the
+    // acceptance gate is cross-frame SE(3) consistency below.
+    std::vector<DenseEval> evals;
+    int rejected_skipped = 0;
     for (const auto& ev : delayed_queue_.frames) {
         const int q = ev.query_id;
         for (const auto& rg : merged) {
             for (int a = rg.first; a <= rg.second; ++a) {
                 if (a < 0 || a >= q) continue;
                 if (q - a < options_.closest_id_th_) continue;
-                LoopCandidate c(a, q);
                 const auto key = std::make_pair(a, q);
+                if (delayed_rejected_pairs_.count(key)) {
+                    ++rejected_skipped;
+                    continue;
+                }
+                LoopCandidate c(a, q);
                 auto it = delayed_cache_.find(key);
                 if (it != delayed_cache_.end()) {
                     c = it->second;
@@ -278,39 +322,182 @@ bool LoopClosing::RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored
                     delayed_cache_[key] = c;
                 }
                 if (c.ndt_score_ <= options_.ndt_score_th_) continue;
+
                 const auto kf1 = all_keyframes_.at(static_cast<size_t>(a));
                 const auto kf2 = all_keyframes_.at(static_cast<size_t>(q));
                 const SE3 rel_opt = kf1->GetOptPose().inverse() * kf2->GetOptPose();
-                // Use the exact EdgeSE3 error definition and the same chi2 /
-                // Cauchy-delta threshold that PoseOptimization's outlier stage
-                // would use.  A candidate that passes here is inserted without a
-                // robust kernel and is not sent through outlier rejection again.
                 const SE3 delta = c.Tij_.inverse() * rel_opt;
                 Eigen::Matrix<double, 6, 1> edge_error;
                 edge_error.head<3>() = delta.translation();
                 edge_error.tail<3>() = delta.so3().unit_quaternion().coeffs().head<3>();
                 const double chi2 = edge_error.dot(info_loops_ * edge_error);
-                const double cauchy_delta = options_.rk_loop_th_;
                 const double res_t = delta.translation().norm();
                 const double res_r = delta.so3().log().norm() * 180.0 / M_PI;
-                const bool pass = std::isfinite(chi2) && chi2 <= cauchy_delta;
+                DenseEval de;
+                de.candidate = c;
+                de.chi2 = chi2;
+                de.res_t = res_t;
+                de.res_r_deg = res_r;
+                evals.push_back(de);
                 LOG(INFO) << "delayed dense a=" << a << " q=" << q << " score=" << c.ndt_score_
-                          << " chi2=" << chi2 << " cauchy_delta=" << cauchy_delta
-                          << " res_t=" << res_t << " res_r_deg=" << res_r << " pass=" << (pass ? 1 : 0);
-                if (pass) {
-                    accepted.push_back(c);
-                    LOG(INFO) << "delayed dense HIT a=" << a << " q=" << q;
-                    return true;
-                }
+                          << " chi2=" << chi2 << " res_t=" << res_t << " res_r_deg=" << res_r
+                          << " diagnostic_only=1";
             }
         }
     }
-    LOG(INFO) << "delayed dense NO_HIT";
-    return false;
+    LOG(INFO) << "delayed dense summary: score_pass_evals=" << evals.size()
+              << " rejected_pair_skips=" << rejected_skipped
+              << " xframe_min_queries=" << delayed_xframe_min_queries_
+              << " xframe_trans=" << delayed_xframe_trans_
+              << " xframe_rot_deg=" << delayed_xframe_rot_deg_
+              << " topn_per_query=" << delayed_xframe_topn_per_query_;
+    if (evals.empty()) {
+        LOG(INFO) << "delayed xf NO_CANDIDATE";
+        return false;
+    }
+
+    // Group by query, rank only for candidate selection (chi2 diagnostic, NOT a
+    // pass/fail threshold), and keep a small top-N per query for clique search.
+    std::map<int, std::vector<const DenseEval*>> by_query;
+    for (const auto& e : evals) by_query[e.candidate.idx2_].push_back(&e);
+    for (auto& kv : by_query) {
+        auto& v = kv.second;
+        std::sort(v.begin(), v.end(), [](const DenseEval* x, const DenseEval* y) {
+            if (x->chi2 != y->chi2) return x->chi2 < y->chi2;
+            return x->candidate.ndt_score_ > y->candidate.ndt_score_;
+        });
+        if (static_cast<int>(v.size()) > delayed_xframe_topn_per_query_) {
+            v.resize(static_cast<size_t>(delayed_xframe_topn_per_query_));
+        }
+    }
+    std::vector<int> qids;
+    std::stringstream qcount_ss;
+    for (const auto& kv : by_query) {
+        qids.push_back(kv.first);
+        qcount_ss << (qcount_ss.tellp() > 0 ? ";" : "") << "q" << kv.first << ":" << kv.second.size();
+    }
+    LOG(INFO) << "delayed xf candidates: queries=" << qids.size()
+              << " per_query_topn=[" << qcount_ss.str() << "]";
+
+    if (static_cast<int>(qids.size()) < delayed_xframe_min_queries_) {
+        LOG(INFO) << "delayed xf NO_CONSENSUS reason=less_than_" << delayed_xframe_min_queries_
+                  << "_queries_with_candidates eligible=" << qids.size();
+        return false;
+    }
+
+    // Cross-frame SE(3) consistency:
+    //   T_qi_qj_loop = T_ai_qi^-1 * T_ai_aj_opt * T_aj_qj
+    //   T_qi_qj_opt  = T_qi_opt^-1 * T_qj_opt
+    //   E = T_qi_qj_loop^-1 * T_qi_qj_opt
+    // Relative motion cancels common drift; this is NOT the absolute pre-opt chi2.
+    auto xf_pair = [this](const LoopCandidate& ci, const LoopCandidate& cj,
+                          double& rt, double& rr) -> bool {
+        const auto kf_ai = all_keyframes_.at(static_cast<size_t>(ci.idx1_));
+        const auto kf_qi = all_keyframes_.at(static_cast<size_t>(ci.idx2_));
+        const auto kf_aj = all_keyframes_.at(static_cast<size_t>(cj.idx1_));
+        const auto kf_qj = all_keyframes_.at(static_cast<size_t>(cj.idx2_));
+        const SE3 T_ai_aj = kf_ai->GetOptPose().inverse() * kf_aj->GetOptPose();
+        const SE3 T_qi_qj_loop = ci.Tij_.inverse() * T_ai_aj * cj.Tij_;
+        const SE3 T_qi_qj_opt = kf_qi->GetOptPose().inverse() * kf_qj->GetOptPose();
+        const SE3 err = T_qi_qj_loop.inverse() * T_qi_qj_opt;
+        rt = err.translation().norm();
+        rr = err.so3().log().norm() * 180.0 / M_PI;
+        return rt <= delayed_xframe_trans_ && rr <= delayed_xframe_rot_deg_;
+    };
+
+    // Diagnostic: pairwise residuals of the best candidate of each query.
+    for (size_t i = 0; i < qids.size(); ++i) {
+        for (size_t j = i + 1; j < qids.size(); ++j) {
+            const auto& ei = *by_query[qids[i]].front();
+            const auto& ej = *by_query[qids[j]].front();
+            double rt = 0, rr = 0;
+            const bool ok = xf_pair(ei.candidate, ej.candidate, rt, rr);
+            LOG(INFO) << "delayed xf diag a1=" << ei.candidate.idx1_ << " q1=" << ei.candidate.idx2_
+                      << " a2=" << ej.candidate.idx1_ << " q2=" << ej.candidate.idx2_
+                      << " res_t=" << rt << " res_r_deg=" << rr << " consistent=" << (ok ? 1 : 0);
+        }
+    }
+
+    // Exact search for the largest mutually consistent set with distinct queries.
+    // At most 5 queries x topN candidates -> small search space.
+    std::vector<const DenseEval*> cur, best;
+    double best_sum_chi2 = std::numeric_limits<double>::infinity();
+    std::function<void(size_t, double)> dfs = [&](size_t qi, double sum_chi2) {
+        if (cur.size() + (qids.size() - qi) < best.size()) return;
+        if (qi == qids.size()) {
+            if (cur.size() > best.size() ||
+                (cur.size() == best.size() && sum_chi2 < best_sum_chi2)) {
+                best = cur;
+                best_sum_chi2 = sum_chi2;
+            }
+            return;
+        }
+        for (const auto* ev : by_query[qids[qi]]) {
+            bool ok = true;
+            for (const auto* prev : cur) {
+                double rt = 0, rr = 0;
+                if (!xf_pair(prev->candidate, ev->candidate, rt, rr)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                cur.push_back(ev);
+                dfs(qi + 1, sum_chi2 + ev->chi2);
+                cur.pop_back();
+            }
+        }
+        dfs(qi + 1, sum_chi2);  // skip this query
+    };
+    dfs(0, 0.0);
+
+    if (static_cast<int>(best.size()) < delayed_xframe_min_queries_) {
+        LOG(INFO) << "delayed xf NO_CONSENSUS reason=max_consistent_group_"
+                  << best.size() << "_lt_" << delayed_xframe_min_queries_
+                  << " eligible_queries=" << qids.size();
+        return false;
+    }
+
+    double max_pair_t = 0.0, max_pair_r = 0.0;
+    for (size_t i = 0; i < best.size(); ++i) {
+        for (size_t j = i + 1; j < best.size(); ++j) {
+            double rt = 0, rr = 0;
+            if (xf_pair(best[i]->candidate, best[j]->candidate, rt, rr)) {
+                max_pair_t = std::max(max_pair_t, rt);
+                max_pair_r = std::max(max_pair_r, rr);
+            }
+        }
+    }
+    std::stringstream group_ss;
+    for (const auto* e : best) {
+        group_ss << " [a=" << e->candidate.idx1_ << " q=" << e->candidate.idx2_
+                 << " score=" << e->candidate.ndt_score_ << " chi2=" << e->chi2
+                 << " res_t=" << e->res_t << " res_r=" << e->res_r_deg << "]";
+    }
+    LOG(INFO) << "delayed xf CONSENSUS group=" << best.size()
+              << " max_pair_res_t=" << max_pair_t << " max_pair_res_r_deg=" << max_pair_r
+              << " members=" << group_ss.str();
+
+    // Pick exactly ONE representative edge from the consensus group.  chi2 is
+    // only a ranking heuristic here; it is not an acceptance threshold.
+    const DenseEval* rep = *std::min_element(best.begin(), best.end(), [](const DenseEval* x, const DenseEval* y) {
+        if (x->chi2 != y->chi2) return x->chi2 < y->chi2;
+        return x->candidate.ndt_score_ > y->candidate.ndt_score_;
+    });
+    accepted.clear();
+    accepted.push_back(rep->candidate);
+    LOG(INFO) << "delayed xf REPRESENTATIVE a=" << rep->candidate.idx1_
+              << " q=" << rep->candidate.idx2_ << " score=" << rep->candidate.ndt_score_
+              << " chi2=" << rep->chi2 << " res_t=" << rep->res_t
+              << " res_r_deg=" << rep->res_r_deg
+              << " (submit 1 edge, keep queue until backend accepts)";
+    return true;
 }
 
 void LoopClosing::ComputeLoopCandidates() {
-    delayed_preaccepted_ = false;
+    delayed_pending_submit_ = false;
+    delayed_submitted_pair_ = {-1, -1};
+    delayed_submitted_edge_.reset();
     if (candidates_.empty()) {
         if (delayed_loop_enabled_) candidates_.clear();
         return;
@@ -336,17 +523,16 @@ void LoopClosing::ComputeLoopCandidates() {
     if (!succ_candidates.empty()) {
         std::vector<int> high_anchors;
         for (const auto& lc : succ_candidates) high_anchors.push_back(static_cast<int>(lc.idx1_));
-        const bool was_flag = delayed_flag_ == 1;
         delayed_queue_.Push(static_cast<int>(cur_kf_->GetID()), high_anchors);
-        // Keep all scored pairs of this trigger query so dense search can reuse
-        // them without running NDT twice.
+        // Drop cached candidates / rejected pairs of frames that just left the queue.
+        PruneDelayedCache();
+        // Keep all scored pairs of the new trigger query for dense-search reuse.
         for (const auto& lc : scored) {
             delayed_cache_[std::make_pair(static_cast<int>(lc.idx1_), static_cast<int>(lc.idx2_))] = lc;
         }
         delayed_scan_pending_ = true;
         LOG(INFO) << "delayed TRIGGER q=" << cur_kf_->GetID() << " high_score_anchors="
                   << high_anchors.size();
-        (void)was_flag;
     }
 
     UpdateDelayedFlag();
@@ -363,17 +549,20 @@ void LoopClosing::ComputeLoopCandidates() {
     delayed_scan_pending_ = false;
 
     std::vector<LoopCandidate> accepted;
-    if (RunDelayedDenseSearch(scored, accepted)) {
-        LOG(INFO) << "delayed ACCEPT and clear queue (accepted=" << accepted.size() << ")";
-        delayed_preaccepted_ = true;
-        delayed_queue_.Clear();
-        delayed_cache_.clear();
-        delayed_flag_ = 0;
+    if (RunDelayedDenseSearch(scored, accepted) && !accepted.empty()) {
+        // One representative edge only.  Do NOT clear the queue here: the queue
+        // stays live until PoseOptimization's original Cauchy/outlier confirms it.
+        delayed_pending_submit_ = true;
+        delayed_submitted_pair_ = {static_cast<int>(accepted.front().idx1_),
+                                   static_cast<int>(accepted.front().idx2_)};
         delayed_scan_pending_ = false;
+        LOG(INFO) << "delayed SUBMIT representative a=" << delayed_submitted_pair_.first
+                  << " q=" << delayed_submitted_pair_.second << " at submission_kf=" << cur_kf_->GetID()
+                  << " queue_size=" << delayed_queue_.Size() << " (queue kept pending backend)";
         candidates_.swap(accepted);
         return;
     }
-    LOG(INFO) << "delayed NO_ACCEPT queue_kept size=" << delayed_queue_.Size()
+    LOG(INFO) << "delayed NO_SUBMIT queue_kept size=" << delayed_queue_.Size()
               << " flag=" << delayed_flag_;
     candidates_.clear();
 }
@@ -499,6 +688,7 @@ void LoopClosing::PoseOptimization() {
     }
 
     /// 回环的约束
+    delayed_submitted_edge_.reset();
     for (auto& c : candidates_) {
         auto e = std::make_shared<miao::EdgeSE3>();
         e->SetVertex(0, optimizer_->GetVertex(c.idx1_));
@@ -506,23 +696,21 @@ void LoopClosing::PoseOptimization() {
         e->SetMeasurement(c.Tij_);
         e->SetInformation(info_loops_);
 
-        if (delayed_loop_enabled_ && delayed_preaccepted_) {
-            // Dense residual gate already applied the EdgeSE3/chi2 Cauchy
-            // delta check.  Enter backend optimization directly: no robust
-            // kernel, so the baseline outlier loop (which skips edges with a
-            // null robust kernel) cannot reject it a second time.
-            LOG(INFO) << "delayed preaccepted edge direct to backend: a=" << c.idx1_
-                      << " q=" << c.idx2_;
-        } else {
-            auto rk = std::make_shared<miao::RobustKernelCauchy>();
-            rk->SetDelta(options_.rk_loop_th_);
-            e->SetRobustKernel(rk);
-        }
+        // The delayed representative is a normal loop edge: restore the exact
+        // original Cauchy robust kernel and let the original backend outlier
+        // stage decide whether it survives.  No bypass is permitted.
+        auto rk = std::make_shared<miao::RobustKernelCauchy>();
+        rk->SetDelta(options_.rk_loop_th_);
+        e->SetRobustKernel(rk);
 
         optimizer_->AddEdge(e);
         edge_loops_.emplace_back(e);
+        if (delayed_loop_enabled_ && delayed_pending_submit_) {
+            delayed_submitted_edge_ = e;
+            LOG(INFO) << "delayed edge submitted to original Cauchy/outlier: a=" << c.idx1_
+                      << " q=" << c.idx2_ << " cauchy_delta=" << options_.rk_loop_th_;
+        }
     }
-    delayed_preaccepted_ = false;
 
     if (optimizer_->GetEdges().empty()) {
         return;
@@ -568,11 +756,47 @@ void LoopClosing::PoseOptimization() {
         optimizer_->InitializeOptimization();
         optimizer_->Optimize(20);
     }
+    // A delayed representative may belong to an older trigger query, so its
+    // endpoint is not necessarily cur_kf_.  Defer queue clearing until the
+    // backend has actually accepted THIS edge (Level 0 after outlier/rollback).
+    const bool delayed_pending_this = delayed_loop_enabled_ && delayed_pending_submit_;
+    const bool delayed_backend_accepted =
+        delayed_pending_this && delayed_submitted_edge_ && delayed_submitted_edge_->Level() == 0;
+
     for (const auto& e : edge_loops_) {
         if (e->Level() == 0 && e->GetVertex(1)->GetId() == cur_kf_->GetID()) {
+            if (delayed_pending_this && e == delayed_submitted_edge_) {
+                // Handled below by the actual submission frame, not by the
+                // original query ID stored in the edge.
+                continue;
+            }
             last_loop_kf_ = cur_kf_;
             break;
         }
+    }
+
+    if (delayed_pending_this) {
+        const auto pair = delayed_submitted_pair_;
+        if (delayed_backend_accepted) {
+            // Cooldown is updated at the actual submission keyframe.
+            last_loop_kf_ = cur_kf_;
+            LOG(INFO) << "delayed BACKEND ACCEPT a=" << pair.first << " q=" << pair.second
+                      << " submission_kf=" << cur_kf_->GetID()
+                      << " -> clear queue/cache; last_loop_kf=submission_kf";
+            delayed_queue_.Clear();
+            delayed_cache_.clear();
+            delayed_rejected_pairs_.clear();
+            delayed_flag_ = 0;
+            delayed_scan_pending_ = false;
+        } else {
+            if (pair.first >= 0 && pair.second >= 0) delayed_rejected_pairs_.insert(pair);
+            LOG(INFO) << "delayed BACKEND REJECT a=" << pair.first << " q=" << pair.second
+                      << " submission_kf=" << cur_kf_->GetID()
+                      << " -> keep queue; pair blacklisted for this queue";
+        }
+        delayed_pending_submit_ = false;
+        delayed_submitted_pair_ = {-1, -1};
+        delayed_submitted_edge_.reset();
     }
 
     if (options_.verbose_) {
