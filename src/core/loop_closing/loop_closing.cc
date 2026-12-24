@@ -92,7 +92,9 @@ void LoopClosing::Init(const std::string yaml_path) {
         }
     }
     if (ndt_yaw_offsets_.empty()) ndt_yaw_offsets_.push_back(0.0);
-    if (const char* v = std::getenv("LIGHTNING_NEAR_XY_M")) near_xy_m_ = std::max(0.0, std::atof(v));
+    // Negative near_xy means: disable the spatial near-history condition
+    // (used for the pure post-loop window experiment, e.g. -1 + window 15).
+    if (const char* v = std::getenv("LIGHTNING_NEAR_XY_M")) near_xy_m_ = std::atof(v);
     if (const char* v = std::getenv("LIGHTNING_LOOP_COOLDOWN_KF")) {
         near_history_loop_window_kf_ = std::max(0, std::atoi(v));
     }
@@ -523,7 +525,8 @@ void LoopClosing::ComputeLoopCandidates() {
 }
 
 bool LoopClosing::HasNearHistoryFrame(int query_id) const {
-    if (near_xy_m_ <= 0.0) return false;
+    if (near_xy_m_ < 0.0) return true;   // spatial near-history check disabled
+    if (near_xy_m_ == 0.0) return false;
     if (query_id < 0 || query_id >= static_cast<int>(all_keyframes_.size())) return false;
     const auto& kq = all_keyframes_[query_id];
     const Vec3d q_pos = kq->GetLIOPose().translation();
