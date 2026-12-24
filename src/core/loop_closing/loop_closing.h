@@ -135,6 +135,7 @@ class LoopClosing {
     int delayed_anchor_radius_ = 10;
     bool delayed_include_ties_ = false;
     double delayed_chi2_max_ = 100000.0;  // loose sanity cap; chi2 stays diagnostic
+    std::vector<double> ndt_yaw_offsets_{0.0};  // initial-yaw NDT candidates (deg)
     DelayedLoopQueue delayed_queue_;
     std::map<std::pair<int, int>, LoopCandidate> delayed_cache_;
     std::set<std::pair<int, int>> delayed_rejected_pairs_;

@@ -80,6 +80,25 @@ void LoopClosing::Init(const std::string yaml_path) {
     if (const char* v = std::getenv("LIGHTNING_FINAL_LOOP_EVENT_WEIGHT")) {
         final_loop_event_weight_ = std::max(0.0, std::atof(v));
     }
+    ndt_yaw_offsets_.clear();
+    if (const char* v = std::getenv("LIGHTNING_NDT_YAW_OFFSETS")) {
+        std::stringstream ss(v);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) {
+            try {
+                ndt_yaw_offsets_.push_back(std::stod(tok));
+            } catch (...) {
+            }
+        }
+    }
+    if (ndt_yaw_offsets_.empty()) ndt_yaw_offsets_.push_back(0.0);
+    {
+        std::stringstream yaw_ss;
+        for (size_t i = 0; i < ndt_yaw_offsets_.size(); ++i) {
+            yaw_ss << (i ? "," : "") << ndt_yaw_offsets_[i];
+        }
+        LOG(INFO) << "NDT initial-yaw candidates (deg): " << yaw_ss.str();
+    }
     delayed_last_miss_kf_ = -1;
     delayed_detection_ran_ = false;
     delayed_queue_.capacity = delayed_queue_len_;
@@ -525,7 +544,24 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         return;
     }
 
-    Mat4f Tw2 = kf2->GetLIOPose().matrix().cast<float>();
+    /// Initial-pose candidates: yaw offsets around query LIOPose.
+    /// Long odometry without loop closure can drift in heading, so align each
+    /// candidate independently with NDT and keep the highest final score.
+    std::vector<Mat4f> guess_transforms;
+    guess_transforms.reserve(ndt_yaw_offsets_.size());
+    for (double yaw_deg : ndt_yaw_offsets_) {
+        SE3 guess = kf2->GetLIOPose();
+        if (std::abs(yaw_deg) > 1e-9) {
+            const double rad = yaw_deg * M_PI / 180.0;
+            const Eigen::Matrix3d Rz =
+                Eigen::AngleAxisd(rad, Vec3d::UnitZ()).toRotationMatrix();
+            // Rotate around the query's own vertical axis; keep translation.
+            guess = guess * SE3(Rz, Vec3d::Zero());
+        }
+        guess_transforms.push_back(guess.matrix().cast<float>());
+    }
+
+    std::vector<double> scores(guess_transforms.size(), 0.0);
 
     /// 不同分辨率下的匹配
     CloudPtr output(new PointCloudType);
@@ -534,24 +570,40 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
     CloudPtr rough_map1, rough_map2;
 
     for (auto& r : res) {
-        pcl::NormalDistributionsTransform<PointType, PointType> ndt;
-        ndt.setTransformationEpsilon(0.05);
-        ndt.setStepSize(0.7);
-        ndt.setMaximumIterations(40);
-
-        ndt.setResolution(r);
         rough_map1 = VoxelGrid(submap_kf1, r * 0.1);
         rough_map2 = VoxelGrid(submap_kf2, r * 0.1);
-        ndt.setInputTarget(rough_map1);
-        ndt.setInputSource(rough_map2);
+        for (size_t gi = 0; gi < guess_transforms.size(); ++gi) {
+            pcl::NormalDistributionsTransform<PointType, PointType> ndt;
+            ndt.setTransformationEpsilon(0.05);
+            ndt.setStepSize(0.7);
+            ndt.setMaximumIterations(40);
 
-        ndt.align(*output, Tw2);
-        Tw2 = ndt.getFinalTransformation();
+            ndt.setResolution(r);
+            ndt.setInputTarget(rough_map1);
+            ndt.setInputSource(rough_map2);
 
-        c.ndt_score_ = ndt.getTransformationProbability();
+            ndt.align(*output, guess_transforms[gi]);
+            guess_transforms[gi] = ndt.getFinalTransformation();
+            const double s = ndt.getTransformationProbability();
+            scores[gi] = std::isfinite(s) ? s : 0.0;
+        }
     }
 
-    Mat4d T = Tw2.cast<double>();
+    size_t best = 0;
+    for (size_t gi = 1; gi < scores.size(); ++gi) {
+        if (scores[gi] > scores[best]) best = gi;
+    }
+    if (ndt_yaw_offsets_.size() > 1) {
+        LOG(INFO) << "ndt yaw search: a=" << c.idx1_ << " q=" << c.idx2_
+                  << " best_yaw_deg=" << ndt_yaw_offsets_[best] << " scores=";
+        for (size_t gi = 0; gi < scores.size(); ++gi) {
+            if (gi) LOG(INFO) << "  ";
+            LOG(INFO) << ndt_yaw_offsets_[gi] << ":" << scores[gi];
+        }
+    }
+
+    c.ndt_score_ = scores[best];
+    Mat4d T = guess_transforms[best].cast<double>();
     Quatd q(T.block<3, 3>(0, 0));
     q.normalize();
     Vec3d t = T.block<3, 1>(0, 3);
