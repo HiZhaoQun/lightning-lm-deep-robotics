@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <iomanip>
 #include <limits>
 #include <set>
@@ -334,6 +335,15 @@ std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> FrameResequencer::IngestLi
         return out;
     }
 
+    // L3 single-front-radar: filter raw points before B3/B4 chunking.
+    // LIGHTNING_ONLY_GROUP=front -> keep ring 0..ring_group_split-1 only;
+    // rear -> keep the upper ring group; unset -> keep both (L0/L1 dual-lidar).
+    int only_group = -1;
+    if (const char* only = std::getenv("LIGHTNING_ONLY_GROUP")) {
+        const std::string o(only);
+        if (o == "front") only_group = 0;
+        else if (o == "rear") only_group = 1;
+    }
     std::vector<TimedPoint> msg_points[2];
     double t_latest_msg = -std::numeric_limits<double>::infinity();
     for (size_t i = 0; i < npts; ++i) {
@@ -348,6 +358,7 @@ std::vector<sensor_msgs::msg::PointCloud2::SharedPtr> FrameResequencer::IngestLi
             std::memcpy(&ring, ptr + ring_off, sizeof(uint16_t));
         }
         const int g = (static_cast<int>(ring) < options_.ring_group_split) ? 0 : 1;
+        if (only_group >= 0 && g != only_group) continue;
         TimedPoint point;
         point.t_abs = t;
         point.ring = ring;
