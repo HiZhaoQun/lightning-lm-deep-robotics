@@ -36,6 +36,7 @@ LoopClosing::~LoopClosing() {
     if (const char* v = std::getenv("LIGHTNING_DELAYED_TOPK")) delayed_topk_ = std::max(1, std::atoi(v));
     if (const char* v = std::getenv("LIGHTNING_DELAYED_ANCHOR_RADIUS")) delayed_anchor_radius_ = std::max(0, std::atoi(v));
     if (const char* v = std::getenv("LIGHTNING_DELAYED_INCLUDE_TIES")) delayed_include_ties_ = std::atoi(v) > 0;
+    delayed_queue_.capacity = delayed_queue_len_;
     if (delayed_loop_enabled_) {
         LOG(INFO) << "delayed loop enabled: queue_len=" << delayed_queue_len_
                   << " flag_span=" << delayed_flag_span_ << " topk=" << delayed_topk_
@@ -173,14 +174,14 @@ void LoopClosing::DetectLoopCandidates() {
 void LoopClosing::UpdateDelayedFlag() {
     delayed_flag_ = 0;
     if (!delayed_loop_enabled_) return;
-    if (delayed_queue_.empty()) return;
-    const int head = delayed_queue_.front().query_id;
-    const int tail = delayed_queue_.back().query_id;
+    if (delayed_queue_.Empty()) return;
+    const int head = delayed_queue_.Front().query_id;
+    const int tail = delayed_queue_.Back().query_id;
     const int span = tail - head;
-    if (static_cast<int>(delayed_queue_.size()) == delayed_queue_len_ && span < delayed_flag_span_) {
+    if (delayed_queue_.Size() == delayed_queue_len_ && span < delayed_flag_span_) {
         delayed_flag_ = 1;
     }
-    LOG(INFO) << "delayed queue size=" << delayed_queue_.size() << " head=" << head
+    LOG(INFO) << "delayed queue size=" << delayed_queue_.Size() << " head=" << head
               << " tail=" << tail << " span=" << span << " flag=" << delayed_flag_;
 }
 
@@ -191,7 +192,7 @@ bool LoopClosing::RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored
     // ID/10 bin.  Repeated anchors within one query are counted once.
     std::map<int, int> bin_votes;
     std::vector<int> anchor_list;
-    for (const auto& ev : delayed_queue_) {
+    for (const auto& ev : delayed_queue_.frames) {
         std::set<int> unique_anchors;
         for (int a : ev.high_score_anchors) {
             if (a < 0 || a >= ev.query_id) continue;
@@ -232,7 +233,7 @@ bool LoopClosing::RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored
     // Merge +/-radius ranges around each selected bin centre (bin*10).
     std::vector<std::pair<int, int>> ranges;
     int max_query = 0;
-    for (const auto& ev : delayed_queue_) max_query = std::max(max_query, ev.query_id);
+    for (const auto& ev : delayed_queue_.frames) max_query = std::max(max_query, ev.query_id);
     for (int b : top_bins) {
         const int center = b * 10;
         const int lo = std::max(0, center - delayed_anchor_radius_);
@@ -261,7 +262,7 @@ bool LoopClosing::RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored
 
     // Reuse scores already computed for trigger queries, otherwise run the
     // standard single-pair NDT registration on the dense frame.
-    for (const auto& ev : delayed_queue_) {
+    for (const auto& ev : delayed_queue_.frames) {
         const int q = ev.query_id;
         for (const auto& rg : merged) {
             for (int a = rg.first; a <= rg.second; ++a) {
@@ -333,20 +334,18 @@ void LoopClosing::ComputeLoopCandidates() {
 
     // Delayed mode.  High-score hits are evidence, not immediate graph edges.
     if (!succ_candidates.empty()) {
-        DelayedTrigger ev;
-        ev.query_id = static_cast<int>(cur_kf_->GetID());
-        for (const auto& lc : succ_candidates) ev.high_score_anchors.push_back(static_cast<int>(lc.idx1_));
+        std::vector<int> high_anchors;
+        for (const auto& lc : succ_candidates) high_anchors.push_back(static_cast<int>(lc.idx1_));
         const bool was_flag = delayed_flag_ == 1;
-        delayed_queue_.push_back(ev);
-        while (static_cast<int>(delayed_queue_.size()) > delayed_queue_len_) delayed_queue_.pop_front();
+        delayed_queue_.Push(static_cast<int>(cur_kf_->GetID()), high_anchors);
         // Keep all scored pairs of this trigger query so dense search can reuse
         // them without running NDT twice.
         for (const auto& lc : scored) {
             delayed_cache_[std::make_pair(static_cast<int>(lc.idx1_), static_cast<int>(lc.idx2_))] = lc;
         }
         delayed_scan_pending_ = true;
-        LOG(INFO) << "delayed TRIGGER q=" << ev.query_id << " high_score_anchors="
-                  << ev.high_score_anchors.size();
+        LOG(INFO) << "delayed TRIGGER q=" << cur_kf_->GetID() << " high_score_anchors="
+                  << high_anchors.size();
         (void)was_flag;
     }
 
@@ -367,14 +366,14 @@ void LoopClosing::ComputeLoopCandidates() {
     if (RunDelayedDenseSearch(scored, accepted)) {
         LOG(INFO) << "delayed ACCEPT and clear queue (accepted=" << accepted.size() << ")";
         delayed_preaccepted_ = true;
-        delayed_queue_.clear();
+        delayed_queue_.Clear();
         delayed_cache_.clear();
         delayed_flag_ = 0;
         delayed_scan_pending_ = false;
         candidates_.swap(accepted);
         return;
     }
-    LOG(INFO) << "delayed NO_ACCEPT queue_kept size=" << delayed_queue_.size()
+    LOG(INFO) << "delayed NO_ACCEPT queue_kept size=" << delayed_queue_.Size()
               << " flag=" << delayed_flag_;
     candidates_.clear();
 }

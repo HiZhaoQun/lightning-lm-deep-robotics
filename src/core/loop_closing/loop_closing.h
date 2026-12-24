@@ -74,9 +74,24 @@ class LoopClosing {
     /// 计算单个回环候选
     void ComputeForCandidate(LoopCandidate& c);
 
-    struct DelayedTrigger {
-        int query_id = -1;
-        std::vector<int> high_score_anchors;
+    // One entry per triggered frame: the frame ID and ALL of its high-score
+    // NDT anchors.  The frame and its anchors are pushed and evicted together.
+    struct DelayedLoopQueue {
+        struct FrameEntry {
+            int query_id = -1;
+            std::vector<int> high_score_anchors;
+        };
+        std::deque<FrameEntry> frames;
+        int capacity = 5;
+        void Push(int query_id, const std::vector<int>& anchors) {
+            frames.push_back(FrameEntry{query_id, anchors});
+            while (static_cast<int>(frames.size()) > capacity) frames.pop_front();
+        }
+        int Size() const { return static_cast<int>(frames.size()); }
+        bool Empty() const { return frames.empty(); }
+        const FrameEntry& Front() const { return frames.front(); }
+        const FrameEntry& Back() const { return frames.back(); }
+        void Clear() { frames.clear(); }
     };
 
     void UpdateDelayedFlag();
@@ -114,7 +129,7 @@ class LoopClosing {
     int delayed_topk_ = 2;
     int delayed_anchor_radius_ = 10;
     bool delayed_include_ties_ = false;
-    std::deque<DelayedTrigger> delayed_queue_;
+    DelayedLoopQueue delayed_queue_;
     std::map<std::pair<int, int>, LoopCandidate> delayed_cache_;
     int delayed_flag_ = 0;
     bool delayed_scan_pending_ = false;
