@@ -27,24 +27,6 @@
 namespace lightning {
 
 LoopClosing::~LoopClosing() {
-    // Delayed loop confirmation (L1 experiment): high-score NDT hits are
-    // collected in a short queue; no new loop enters the graph until the
-    // queue flag is set and a dense anchor-neighbourhood search confirms it.
-    if (const char* v = std::getenv("LIGHTNING_DELAYED_LOOP")) delayed_loop_enabled_ = std::atoi(v) > 0;
-    if (const char* v = std::getenv("LIGHTNING_DELAYED_QUEUE_LEN")) delayed_queue_len_ = std::max(1, std::atoi(v));
-    if (const char* v = std::getenv("LIGHTNING_DELAYED_FLAG_SPAN")) delayed_flag_span_ = std::max(1, std::atoi(v));
-    if (const char* v = std::getenv("LIGHTNING_DELAYED_TOPK")) delayed_topk_ = std::max(1, std::atoi(v));
-    if (const char* v = std::getenv("LIGHTNING_DELAYED_ANCHOR_RADIUS")) delayed_anchor_radius_ = std::max(0, std::atoi(v));
-    if (const char* v = std::getenv("LIGHTNING_DELAYED_INCLUDE_TIES")) delayed_include_ties_ = std::atoi(v) > 0;
-    delayed_queue_.capacity = delayed_queue_len_;
-    if (delayed_loop_enabled_) {
-        LOG(INFO) << "delayed loop enabled: queue_len=" << delayed_queue_len_
-                  << " flag_span=" << delayed_flag_span_ << " topk=" << delayed_topk_
-                  << " include_ties=" << delayed_include_ties_
-                  << " anchor_radius=" << delayed_anchor_radius_
-                  << " residual_gate=chi2<=rk_loop_th";
-    }
-
     if (options_.online_mode_) {
         kf_thread_.Quit();
     }
@@ -81,6 +63,24 @@ void LoopClosing::Init(const std::string yaml_path) {
         options_.with_height_ = yaml.GetValue<bool>("loop_closing", "with_height");
         options_.optimize_on_every_keyframe_ =
             YAML::LoadFile(yaml_path)["loop_closing"]["optimize_on_every_keyframe"].as<bool>(true);
+    }
+
+    // Delayed loop confirmation (L1 experiment): high-score NDT hits are
+    // collected in a short queue; no new loop enters the graph until the
+    // queue flag is set and a dense anchor-neighbourhood search confirms it.
+    if (const char* v = std::getenv("LIGHTNING_DELAYED_LOOP")) delayed_loop_enabled_ = std::atoi(v) > 0;
+    if (const char* v = std::getenv("LIGHTNING_DELAYED_QUEUE_LEN")) delayed_queue_len_ = std::max(1, std::atoi(v));
+    if (const char* v = std::getenv("LIGHTNING_DELAYED_FLAG_SPAN")) delayed_flag_span_ = std::max(1, std::atoi(v));
+    if (const char* v = std::getenv("LIGHTNING_DELAYED_TOPK")) delayed_topk_ = std::max(1, std::atoi(v));
+    if (const char* v = std::getenv("LIGHTNING_DELAYED_ANCHOR_RADIUS")) delayed_anchor_radius_ = std::max(0, std::atoi(v));
+    if (const char* v = std::getenv("LIGHTNING_DELAYED_INCLUDE_TIES")) delayed_include_ties_ = std::atoi(v) > 0;
+    delayed_queue_.capacity = delayed_queue_len_;
+    if (delayed_loop_enabled_) {
+        LOG(INFO) << "delayed loop enabled: queue_len=" << delayed_queue_len_
+                  << " flag_span=" << delayed_flag_span_ << " topk=" << delayed_topk_
+                  << " include_ties=" << delayed_include_ties_
+                  << " anchor_radius=" << delayed_anchor_radius_
+                  << " residual_gate=chi2<=rk_loop_th";
     }
 
     if (options_.online_mode_) {
