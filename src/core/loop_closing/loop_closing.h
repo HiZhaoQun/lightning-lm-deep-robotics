@@ -114,12 +114,11 @@ class LoopClosing {
     int delayed_topk_ = 2;
     int delayed_anchor_radius_ = 10;
     bool delayed_include_ties_ = false;
-    double delayed_accept_trans_ = 1.0;
-    double delayed_accept_rot_deg_ = 10.0;
     std::deque<DelayedTrigger> delayed_queue_;
     std::map<std::pair<int, int>, LoopCandidate> delayed_cache_;
     int delayed_flag_ = 0;
     bool delayed_scan_pending_ = false;
+    bool delayed_preaccepted_ = false;
 };
 
 }  // namespace lightning

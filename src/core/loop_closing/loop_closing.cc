@@ -36,15 +36,12 @@ LoopClosing::~LoopClosing() {
     if (const char* v = std::getenv("LIGHTNING_DELAYED_TOPK")) delayed_topk_ = std::max(1, std::atoi(v));
     if (const char* v = std::getenv("LIGHTNING_DELAYED_ANCHOR_RADIUS")) delayed_anchor_radius_ = std::max(0, std::atoi(v));
     if (const char* v = std::getenv("LIGHTNING_DELAYED_INCLUDE_TIES")) delayed_include_ties_ = std::atoi(v) > 0;
-    if (const char* v = std::getenv("LIGHTNING_DELAYED_ACCEPT_TRANS")) delayed_accept_trans_ = std::max(0.0, std::atof(v));
-    if (const char* v = std::getenv("LIGHTNING_DELAYED_ACCEPT_ROT_DEG")) delayed_accept_rot_deg_ = std::max(0.0, std::atof(v));
     if (delayed_loop_enabled_) {
         LOG(INFO) << "delayed loop enabled: queue_len=" << delayed_queue_len_
                   << " flag_span=" << delayed_flag_span_ << " topk=" << delayed_topk_
                   << " include_ties=" << delayed_include_ties_
                   << " anchor_radius=" << delayed_anchor_radius_
-                  << " accept_trans=" << delayed_accept_trans_
-                  << " accept_rot_deg=" << delayed_accept_rot_deg_;
+                  << " residual_gate=chi2<=rk_loop_th";
     }
 
     if (options_.online_mode_) {
@@ -283,11 +280,21 @@ bool LoopClosing::RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored
                 const auto kf1 = all_keyframes_.at(static_cast<size_t>(a));
                 const auto kf2 = all_keyframes_.at(static_cast<size_t>(q));
                 const SE3 rel_opt = kf1->GetOptPose().inverse() * kf2->GetOptPose();
-                const SE3 err = c.Tij_.inverse() * rel_opt;
-                const double res_t = err.translation().norm();
-                const double res_r = err.so3().log().norm() * 180.0 / M_PI;
-                const bool pass = res_t <= delayed_accept_trans_ && res_r <= delayed_accept_rot_deg_;
+                // Use the exact EdgeSE3 error definition and the same chi2 /
+                // Cauchy-delta threshold that PoseOptimization's outlier stage
+                // would use.  A candidate that passes here is inserted without a
+                // robust kernel and is not sent through outlier rejection again.
+                const SE3 delta = c.Tij_.inverse() * rel_opt;
+                Eigen::Matrix<double, 6, 1> edge_error;
+                edge_error.head<3>() = delta.translation();
+                edge_error.tail<3>() = delta.so3().unit_quaternion().coeffs().head<3>();
+                const double chi2 = edge_error.dot(info_loops_ * edge_error);
+                const double cauchy_delta = options_.rk_loop_th_;
+                const double res_t = delta.translation().norm();
+                const double res_r = delta.so3().log().norm() * 180.0 / M_PI;
+                const bool pass = std::isfinite(chi2) && chi2 <= cauchy_delta;
                 LOG(INFO) << "delayed dense a=" << a << " q=" << q << " score=" << c.ndt_score_
+                          << " chi2=" << chi2 << " cauchy_delta=" << cauchy_delta
                           << " res_t=" << res_t << " res_r_deg=" << res_r << " pass=" << (pass ? 1 : 0);
                 if (pass) {
                     accepted.push_back(c);
@@ -302,6 +309,7 @@ bool LoopClosing::RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored
 }
 
 void LoopClosing::ComputeLoopCandidates() {
+    delayed_preaccepted_ = false;
     if (candidates_.empty()) {
         if (delayed_loop_enabled_) candidates_.clear();
         return;
@@ -358,6 +366,7 @@ void LoopClosing::ComputeLoopCandidates() {
     std::vector<LoopCandidate> accepted;
     if (RunDelayedDenseSearch(scored, accepted)) {
         LOG(INFO) << "delayed ACCEPT and clear queue (accepted=" << accepted.size() << ")";
+        delayed_preaccepted_ = true;
         delayed_queue_.clear();
         delayed_cache_.clear();
         delayed_flag_ = 0;
@@ -498,13 +507,23 @@ void LoopClosing::PoseOptimization() {
         e->SetMeasurement(c.Tij_);
         e->SetInformation(info_loops_);
 
-        auto rk = std::make_shared<miao::RobustKernelCauchy>();
-        rk->SetDelta(options_.rk_loop_th_);
-        e->SetRobustKernel(rk);
+        if (delayed_loop_enabled_ && delayed_preaccepted_) {
+            // Dense residual gate already applied the EdgeSE3/chi2 Cauchy
+            // delta check.  Enter backend optimization directly: no robust
+            // kernel, so the baseline outlier loop (which skips edges with a
+            // null robust kernel) cannot reject it a second time.
+            LOG(INFO) << "delayed preaccepted edge direct to backend: a=" << c.idx1_
+                      << " q=" << c.idx2_;
+        } else {
+            auto rk = std::make_shared<miao::RobustKernelCauchy>();
+            rk->SetDelta(options_.rk_loop_th_);
+            e->SetRobustKernel(rk);
+        }
 
         optimizer_->AddEdge(e);
         edge_loops_.emplace_back(e);
     }
+    delayed_preaccepted_ = false;
 
     if (optimizer_->GetEdges().empty()) {
         return;
