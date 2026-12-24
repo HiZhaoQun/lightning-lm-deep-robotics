@@ -465,6 +465,11 @@ void LoopClosing::ComputeLoopCandidates() {
         delayed_scan_pending_ = false;
         LOG(INFO) << "delayed SUBMIT " << accepted.size() << " dense candidates at submission_kf="
                   << cur_kf_->GetID() << " queue_size=" << delayed_queue_.Size()
+                  << " online_event_weight="
+                  << (final_loop_event_weight_ > 0.0 ? final_loop_event_weight_ : 1.0)
+                  << " per_edge_info_weight="
+                  << ((final_loop_event_weight_ > 0.0 ? final_loop_event_weight_ : 1.0) /
+                      static_cast<double>(accepted.size()))
                   << " (queue kept pending backend Cauchy/outlier)";
         candidates_.swap(accepted);
         return;
@@ -596,12 +601,18 @@ void LoopClosing::PoseOptimization() {
 
     /// 回环的约束
     delayed_submitted_edges_.clear();
+    const bool delayed_event_submit =
+        delayed_loop_enabled_ && delayed_pending_submit_ && !candidates_.empty();
+    const double configured_event_weight =
+        final_loop_event_weight_ > 0.0 ? final_loop_event_weight_ : 1.0;
+    const double online_edge_weight =
+        delayed_event_submit ? (configured_event_weight / static_cast<double>(candidates_.size())) : 1.0;
     for (auto& c : candidates_) {
         auto e = std::make_shared<miao::EdgeSE3>();
         e->SetVertex(0, optimizer_->GetVertex(c.idx1_));
         e->SetVertex(1, optimizer_->GetVertex(c.idx2_));
         e->SetMeasurement(c.Tij_);
-        e->SetInformation(info_loops_);
+        e->SetInformation(info_loops_ * online_edge_weight);
 
         // Every submitted dense candidate is a normal loop edge: restore the
         // exact original Cauchy robust kernel and let the original backend
@@ -615,7 +626,8 @@ void LoopClosing::PoseOptimization() {
         if (delayed_loop_enabled_ && delayed_pending_submit_) {
             delayed_submitted_edges_.push_back(e);
             LOG(INFO) << "delayed edge submitted to original Cauchy/outlier: a=" << c.idx1_
-                      << " q=" << c.idx2_ << " cauchy_delta=" << options_.rk_loop_th_;
+                      << " q=" << c.idx2_ << " cauchy_delta=" << options_.rk_loop_th_
+                      << " info_weight=" << online_edge_weight;
         }
     }
 
