@@ -92,6 +92,10 @@ void LoopClosing::Init(const std::string yaml_path) {
         }
     }
     if (ndt_yaw_offsets_.empty()) ndt_yaw_offsets_.push_back(0.0);
+    if (const char* v = std::getenv("LIGHTNING_NEAR_XY_M")) near_xy_m_ = std::max(0.0, std::atof(v));
+    if (const char* v = std::getenv("LIGHTNING_LOOP_COOLDOWN_KF")) {
+        delayed_loop_cooldown_kf_ = std::max(0, std::atoi(v));
+    }
     {
         std::stringstream yaw_ss;
         for (size_t i = 0; i < ndt_yaw_offsets_.size(); ++i) {
@@ -110,6 +114,8 @@ void LoopClosing::Init(const std::string yaml_path) {
                   << " chi2_max=" << delayed_chi2_max_
                   << " (chi2 diagnostic sanity cap only; 0 disables cap)"
                   << " retry_gap_after_no_high_score=" << options_.loop_retry_kf_gap_
+                  << " near_xy_m=" << near_xy_m_
+                  << " loop_cooldown_kf=" << delayed_loop_cooldown_kf_
                   << " final_loop_event_weight=" << final_loop_event_weight_;
     }
 
@@ -165,9 +171,11 @@ void LoopClosing::DetectLoopCandidates() {
         // Delayed mode: a high-score NDT frame counts as a loop detection and
         // does NOT enter the retry gap.  Only after a frame with NO high-score
         // candidate do subsequent frames skip detection for loop_retry_kf_gap.
-        if (last_loop_kf_ && (cur_kf_->GetID() - last_loop_kf_->GetID()) <= options_.loop_kf_gap_) {
-            LOG(INFO) << "delayed DETECT_SKIP reason=after_accepted_loop last_loop_kf="
-                      << last_loop_kf_->GetID() << " loop_kf_gap=" << options_.loop_kf_gap_;
+        const int accepted_cooldown = std::max(options_.loop_kf_gap_, delayed_loop_cooldown_kf_);
+        if (last_loop_kf_ && (cur_kf_->GetID() - last_loop_kf_->GetID()) <= accepted_cooldown) {
+            LOG(INFO) << "delayed DETECT_SKIP reason=cooldown_after_accepted_loop last_loop_kf="
+                      << last_loop_kf_->GetID() << " loop_kf_gap=" << options_.loop_kf_gap_
+                      << " cooldown_kf=" << delayed_loop_cooldown_kf_;
             return;
         }
         if (delayed_last_miss_kf_ >= 0 &&
@@ -189,6 +197,7 @@ void LoopClosing::DetectLoopCandidates() {
         }
     }
 
+    int xy_near_skipped = 0;
     for (auto kf : kfs_mapping) {
         if (check_first != nullptr && abs(int(kf->GetID() - check_first->GetID())) <= options_.min_id_interval_) {
             // 同条轨迹内，跳过一定的ID区间
@@ -205,12 +214,22 @@ void LoopClosing::DetectLoopCandidates() {
         double range_th = options_.max_range_;
 
         if (t2d < range_th) {
+            check_first = kf;
+            if (!PassNearXyGate(static_cast<int>(kf->GetID()), static_cast<int>(cur_kf_->GetID()))) {
+                ++xy_near_skipped;
+                continue;
+            }
             LoopCandidate c(kf->GetID(), cur_kf_->GetID());
             c.Tij_ = kf->GetLIOPose().inverse() * cur_kf_->GetLIOPose();
 
             candidates_.emplace_back(c);
-            check_first = kf;
         }
+    }
+
+    if (delayed_loop_enabled_) {
+        LOG(INFO) << "delayed XY_GATE near_xy_m=" << near_xy_m_
+                  << " candidates=" << candidates_.size()
+                  << " skipped_far=" << xy_near_skipped;
     }
 
     if (!candidates_.empty() && !delayed_loop_enabled_) {
@@ -344,12 +363,18 @@ bool LoopClosing::RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored
     int score_pass = 0;
     int chi2_cap_filtered = 0;
     int rejected_skipped = 0;
+    int xy_gate_skipped = 0;
     for (const auto& ev : delayed_queue_.frames) {
         const int q = ev.query_id;
+        const double chosen_yaw_deg = ev.best_yaw_deg;
         for (const auto& rg : merged) {
             for (int a = rg.first; a <= rg.second; ++a) {
                 if (a < 0 || a >= q) continue;
                 if (q - a < options_.closest_id_th_) continue;
+                if (!PassNearXyGate(a, q)) {
+                    ++xy_gate_skipped;
+                    continue;
+                }
                 const auto key = std::make_pair(a, q);
                 if (delayed_rejected_pairs_.count(key)) {
                     ++rejected_skipped;
@@ -360,7 +385,7 @@ bool LoopClosing::RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored
                 if (it != delayed_cache_.end()) {
                     c = it->second;
                 } else {
-                    ComputeForCandidate(c);
+                    ComputeForCandidateAtYaw(c, chosen_yaw_deg);
                     delayed_cache_[key] = c;
                 }
                 if (c.ndt_score_ <= options_.ndt_score_th_) continue;
@@ -380,6 +405,7 @@ bool LoopClosing::RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored
                     std::isfinite(chi2) && (delayed_chi2_max_ <= 0.0 || chi2 <= delayed_chi2_max_);
                 if (!cap_ok) ++chi2_cap_filtered;
                 LOG(INFO) << "delayed dense a=" << a << " q=" << q << " score=" << c.ndt_score_
+                          << " yaw_deg=" << chosen_yaw_deg
                           << " chi2=" << chi2 << " res_t=" << res_t << " res_r_deg=" << res_r
                           << " chi2_max=" << delayed_chi2_max_
                           << " kept=" << (cap_ok ? 1 : 0);
@@ -391,6 +417,7 @@ bool LoopClosing::RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored
               << " submitted=" << accepted.size()
               << " chi2_cap_filtered=" << chi2_cap_filtered
               << " rejected_pair_skips=" << rejected_skipped
+              << " xy_gate_skipped=" << xy_gate_skipped
               << " chi2_max=" << delayed_chi2_max_
               << " (diagnostic only; all score>0.6 dense candidates submitted subject to loose cap)";
     return !accepted.empty();
@@ -412,7 +439,8 @@ void LoopClosing::ComputeLoopCandidates() {
         return;
     }
 
-    std::for_each(candidates_.begin(), candidates_.end(), [this](LoopCandidate& c) { ComputeForCandidate(c); });
+    double chosen_yaw_deg = 0.0;
+    candidates_ = EvaluateQueryYaw(candidates_, static_cast<int>(cur_kf_->GetID()), chosen_yaw_deg);
     std::vector<LoopCandidate> scored = candidates_;
     std::vector<LoopCandidate> succ_candidates;
     for (const auto& lc : scored) {
@@ -447,7 +475,7 @@ void LoopClosing::ComputeLoopCandidates() {
     if (!succ_candidates.empty()) {
         std::vector<int> high_anchors;
         for (const auto& lc : succ_candidates) high_anchors.push_back(static_cast<int>(lc.idx1_));
-        delayed_queue_.Push(static_cast<int>(cur_kf_->GetID()), high_anchors);
+        delayed_queue_.Push(static_cast<int>(cur_kf_->GetID()), high_anchors, chosen_yaw_deg);
         // Drop cached candidates / rejected pairs of frames that just left the queue.
         PruneDelayedCache();
         // Keep all scored pairs of the new trigger query for dense-search reuse.
@@ -456,7 +484,7 @@ void LoopClosing::ComputeLoopCandidates() {
         }
         delayed_scan_pending_ = true;
         LOG(INFO) << "delayed TRIGGER q=" << cur_kf_->GetID() << " high_score_anchors="
-                  << high_anchors.size();
+                  << high_anchors.size() << " chosen_yaw_deg=" << chosen_yaw_deg;
     }
 
     UpdateDelayedFlag();
@@ -498,75 +526,75 @@ void LoopClosing::ComputeLoopCandidates() {
     candidates_.clear();
 }
 
-void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
-    LOG(INFO) << "aligning " << c.idx1_ << " with " << c.idx2_;
+bool LoopClosing::PassNearXyGate(int anchor_id, int query_id) const {
+    if (near_xy_m_ <= 0.0) return true;
+    if (anchor_id < 0 || query_id < 0 ||
+        anchor_id >= static_cast<int>(all_keyframes_.size()) ||
+        query_id >= static_cast<int>(all_keyframes_.size())) {
+        return false;
+    }
+    const auto& ka = all_keyframes_[anchor_id];
+    const auto& kq = all_keyframes_[query_id];
+    const Vec3d dt = ka->GetLIOPose().translation() - kq->GetLIOPose().translation();
+    return dt.head<2>().norm() <= near_xy_m_;
+}
+
+std::vector<LoopCandidate> LoopClosing::ComputeForCandidateYaws(
+    const LoopCandidate& c, const std::vector<double>& yaw_deg_list) {
+    std::vector<LoopCandidate> out;
+    if (yaw_deg_list.empty()) return out;
+
     const int submap_idx_range = 40;
-    auto kf1 = all_keyframes_.at(c.idx1_), kf2 = all_keyframes_.at(c.idx2_);
+    auto kf1 = all_keyframes_.at(c.idx1_);
+    auto kf2 = all_keyframes_.at(c.idx2_);
 
     auto build_submap = [this](int given_id, bool build_in_world) -> CloudPtr {
         CloudPtr submap(new PointCloudType);
         for (int idx = -submap_idx_range; idx < submap_idx_range; idx += 4) {
             int id = idx + given_id;
-            if (id < 0 || id >= all_keyframes_.size()) {
+            if (id < 0 || id >= static_cast<int>(all_keyframes_.size())) {
                 continue;
             }
-
             auto kf = all_keyframes_[id];
             CloudPtr cloud = kf->GetCloud();
+            if (cloud->empty()) continue;
 
-            // RemoveGround(cloud, 0.1);
-
-            if (cloud->empty()) {
-                continue;
-            }
-
-            // 转到世界系下
             SE3 Twb = kf->GetLIOPose();
-
             if (!build_in_world) {
                 Twb = all_keyframes_.at(given_id)->GetLIOPose().inverse() * Twb;
             }
-
             CloudPtr cloud_trans(new PointCloudType);
             pcl::transformPointCloud(*cloud, *cloud_trans, Twb.matrix());
-
             *submap += *cloud_trans;
         }
         return submap;
     };
 
-    auto submap_kf1 = build_submap(kf1->GetID(), true);
-
+    auto submap_kf1 = build_submap(static_cast<int>(kf1->GetID()), true);
     CloudPtr submap_kf2 = kf2->GetCloud();
-
     if (submap_kf1->empty() || submap_kf2->empty()) {
-        c.ndt_score_ = 0;
-        return;
+        out.assign(yaw_deg_list.size(), c);
+        for (auto& o : out) o.ndt_score_ = 0.0;
+        return out;
     }
 
-    /// Initial-pose candidates: yaw offsets around query LIOPose.
-    /// Long odometry without loop closure can drift in heading, so align each
-    /// candidate independently with NDT and keep the highest final score.
+    // Initial-pose candidates: yaw around query LIOPose (translation unchanged).
     std::vector<Mat4f> guess_transforms;
-    guess_transforms.reserve(ndt_yaw_offsets_.size());
-    for (double yaw_deg : ndt_yaw_offsets_) {
+    guess_transforms.reserve(yaw_deg_list.size());
+    for (double yaw_deg : yaw_deg_list) {
         SE3 guess = kf2->GetLIOPose();
         if (std::abs(yaw_deg) > 1e-9) {
             const double rad = yaw_deg * M_PI / 180.0;
             const Eigen::Matrix3d Rz =
                 Eigen::AngleAxisd(rad, Vec3d::UnitZ()).toRotationMatrix();
-            // Rotate around the query's own vertical axis; keep translation.
             guess = guess * SE3(Rz, Vec3d::Zero());
         }
         guess_transforms.push_back(guess.matrix().cast<float>());
     }
 
     std::vector<double> scores(guess_transforms.size(), 0.0);
-
-    /// 不同分辨率下的匹配
     CloudPtr output(new PointCloudType);
     std::vector<double> res{10.0, 5.0, 2.0, 1.0};
-
     CloudPtr rough_map1, rough_map2;
 
     for (auto& r : res) {
@@ -577,11 +605,9 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
             ndt.setTransformationEpsilon(0.05);
             ndt.setStepSize(0.7);
             ndt.setMaximumIterations(40);
-
             ndt.setResolution(r);
             ndt.setInputTarget(rough_map1);
             ndt.setInputSource(rough_map2);
-
             ndt.align(*output, guess_transforms[gi]);
             guess_transforms[gi] = ndt.getFinalTransformation();
             const double s = ndt.getTransformationProbability();
@@ -589,31 +615,79 @@ void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
         }
     }
 
-    size_t best = 0;
-    for (size_t gi = 1; gi < scores.size(); ++gi) {
-        if (scores[gi] > scores[best]) best = gi;
+    out.reserve(yaw_deg_list.size());
+    for (size_t gi = 0; gi < yaw_deg_list.size(); ++gi) {
+        LoopCandidate o = c;
+        o.ndt_score_ = scores[gi];
+        Mat4d T = guess_transforms[gi].cast<double>();
+        Quatd q(T.block<3, 3>(0, 0));
+        q.normalize();
+        Vec3d t = T.block<3, 1>(0, 3);
+        o.Tij_ = kf1->GetLIOPose().inverse() * SE3(q, t);
+        out.push_back(o);
     }
-    if (ndt_yaw_offsets_.size() > 1) {
-        LOG(INFO) << "ndt yaw search: a=" << c.idx1_ << " q=" << c.idx2_
-                  << " best_yaw_deg=" << ndt_yaw_offsets_[best] << " scores=";
-        for (size_t gi = 0; gi < scores.size(); ++gi) {
-            if (gi) LOG(INFO) << "  ";
-            LOG(INFO) << ndt_yaw_offsets_[gi] << ":" << scores[gi];
+    return out;
+}
+
+std::vector<LoopCandidate> LoopClosing::EvaluateQueryYaw(
+    const std::vector<LoopCandidate>& cands, int query_id, double& chosen_yaw_deg) {
+    chosen_yaw_deg = ndt_yaw_offsets_.empty() ? 0.0 : ndt_yaw_offsets_.front();
+    if (cands.empty()) return {};
+
+    std::vector<std::vector<LoopCandidate>> per_anchor(cands.size());
+    std::vector<double> yaw_max(ndt_yaw_offsets_.size(), -1.0);
+    for (size_t i = 0; i < cands.size(); ++i) {
+        per_anchor[i] = ComputeForCandidateYaws(cands[i], ndt_yaw_offsets_);
+        std::stringstream ss;
+        int pair_best = 0;
+        for (size_t yi = 0; yi < per_anchor[i].size(); ++yi) {
+            const double s = per_anchor[i][yi].ndt_score_;
+            yaw_max[yi] = std::max(yaw_max[yi], s);
+            if (s > per_anchor[i][pair_best].ndt_score_) pair_best = static_cast<int>(yi);
+            if (yi) ss << " ";
+            ss << ndt_yaw_offsets_[yi] << ":" << s;
+        }
+        LOG(INFO) << "ndt yaw pair a=" << cands[i].idx1_ << " q=" << cands[i].idx2_
+                  << " scores=" << ss.str()
+                  << " best_yaw_deg=" << ndt_yaw_offsets_[pair_best];
+    }
+
+    size_t best_yi = 0;
+    for (size_t yi = 1; yi < yaw_max.size(); ++yi) {
+        if (yaw_max[yi] > yaw_max[best_yi] + 1e-9) {
+            best_yi = yi;
+        } else if (std::abs(yaw_max[yi] - yaw_max[best_yi]) <= 1e-9 &&
+                   std::abs(ndt_yaw_offsets_[yi]) < std::abs(ndt_yaw_offsets_[best_yi])) {
+            best_yi = yi;
         }
     }
+    chosen_yaw_deg = ndt_yaw_offsets_[best_yi];
 
-    c.ndt_score_ = scores[best];
-    Mat4d T = guess_transforms[best].cast<double>();
-    Quatd q(T.block<3, 3>(0, 0));
-    q.normalize();
-    Vec3d t = T.block<3, 1>(0, 3);
+    std::vector<LoopCandidate> chosen;
+    chosen.reserve(cands.size());
+    int high_at_best = 0;
+    for (size_t i = 0; i < cands.size(); ++i) {
+        chosen.push_back(per_anchor[i][best_yi]);
+        if (chosen.back().ndt_score_ > options_.ndt_score_th_) ++high_at_best;
+    }
+    std::stringstream ms;
+    for (size_t yi = 0; yi < yaw_max.size(); ++yi) {
+        if (yi) ms << " ";
+        ms << ndt_yaw_offsets_[yi] << ":" << yaw_max[yi];
+    }
+    LOG(INFO) << "query yaw choose q=" << query_id << " best_yaw_deg=" << chosen_yaw_deg
+              << " max_scores=" << ms.str() << " anchors=" << chosen.size()
+              << " high_at_best=" << high_at_best;
+    return chosen;
+}
 
-    c.Tij_ = kf1->GetLIOPose().inverse() * SE3(q, t);
+void LoopClosing::ComputeForCandidateAtYaw(LoopCandidate& c, double yaw_deg) {
+    auto out = ComputeForCandidateYaws(c, std::vector<double>{yaw_deg});
+    if (!out.empty()) c = out.front();
+}
 
-    // pcl::io::savePCDFileBinaryCompressed(
-    //     "./data/lc_" + std::to_string(c.idx1_) + "_" + std::to_string(c.idx2_) + "_out.pcd", *output);
-    // pcl::io::savePCDFileBinaryCompressed(
-    //     "./data/lc_" + std::to_string(c.idx1_) + "_" + std::to_string(c.idx2_) + "_tgt.pcd", *rough_map1);
+void LoopClosing::ComputeForCandidate(LoopCandidate& c) {
+    ComputeForCandidateAtYaw(c, 0.0);
 }
 
 void LoopClosing::PoseOptimization() {

@@ -77,6 +77,12 @@ class LoopClosing {
 
     /// 计算单个回环候选
     void ComputeForCandidate(LoopCandidate& c);
+    void ComputeForCandidateAtYaw(LoopCandidate& c, double yaw_deg);
+    std::vector<LoopCandidate> ComputeForCandidateYaws(const LoopCandidate& c,
+                                                      const std::vector<double>& yaw_deg_list);
+    std::vector<LoopCandidate> EvaluateQueryYaw(const std::vector<LoopCandidate>& cands,
+                                                int query_id, double& chosen_yaw_deg);
+    bool PassNearXyGate(int anchor_id, int query_id) const;
 
     // One entry per triggered frame: the frame ID and ALL of its high-score
     // NDT anchors.  The frame and its anchors are pushed and evicted together.
@@ -84,11 +90,16 @@ class LoopClosing {
         struct FrameEntry {
             int query_id = -1;
             std::vector<int> high_score_anchors;
+            double best_yaw_deg = 0.0;  // query-level chosen yaw hypothesis
         };
         std::deque<FrameEntry> frames;
         int capacity = 5;
-        void Push(int query_id, const std::vector<int>& anchors) {
-            frames.push_back(FrameEntry{query_id, anchors});
+        void Push(int query_id, const std::vector<int>& anchors, double best_yaw_deg = 0.0) {
+            FrameEntry entry;
+            entry.query_id = query_id;
+            entry.high_score_anchors = anchors;
+            entry.best_yaw_deg = best_yaw_deg;
+            frames.push_back(entry);
             while (static_cast<int>(frames.size()) > capacity) frames.pop_front();
         }
         int Size() const { return static_cast<int>(frames.size()); }
@@ -135,7 +146,9 @@ class LoopClosing {
     int delayed_anchor_radius_ = 10;
     bool delayed_include_ties_ = false;
     double delayed_chi2_max_ = 100000.0;  // loose sanity cap; chi2 stays diagnostic
-    std::vector<double> ndt_yaw_offsets_{0.0};  // initial-yaw NDT candidates (deg)
+    std::vector<double> ndt_yaw_offsets_{-10.0, 0.0, 10.0};  // query-level yaw candidates (deg)
+    double near_xy_m_ = 10.0;                  // pre-NDT XY-near gate (LIOPose XY, metres)
+    int delayed_loop_cooldown_kf_ = 100;       // skip detection after accepted loop
     DelayedLoopQueue delayed_queue_;
     std::map<std::pair<int, int>, LoopCandidate> delayed_cache_;
     std::set<std::pair<int, int>> delayed_rejected_pairs_;
