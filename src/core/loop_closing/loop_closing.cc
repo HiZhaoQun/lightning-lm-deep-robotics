@@ -98,6 +98,25 @@ void LoopClosing::Init(const std::string yaml_path) {
         }
     }
     if (ndt_yaw_offsets_.empty()) ndt_yaw_offsets_.push_back(0.0);
+    ndt_resolutions_.clear();
+    if (const char* v = std::getenv("LIGHTNING_NDT_RESOLUTIONS")) {
+        std::stringstream ss(v);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) {
+            try {
+                const double r = std::stod(tok);
+                if (r > 0.0) ndt_resolutions_.push_back(r);
+            } catch (...) {
+            }
+        }
+    }
+    if (ndt_resolutions_.empty()) ndt_resolutions_ = {10.0, 5.0, 2.0, 1.0};
+    if (const char* v = std::getenv("LIGHTNING_NDT_COARSE_STEP")) {
+        ndt_coarse_step_ = std::max(0.05, std::atof(v));
+    }
+    if (const char* v = std::getenv("LIGHTNING_NDT_COARSE_ITERS")) {
+        ndt_coarse_iterations_ = std::max(1, std::atoi(v));
+    }
     // Negative near_xy means: disable the spatial near-history condition
     // (used for the pure post-loop window experiment, e.g. -1 + window 15).
     if (const char* v = std::getenv("LIGHTNING_NEAR_XY_M")) near_xy_m_ = std::atof(v);
@@ -110,6 +129,13 @@ void LoopClosing::Init(const std::string yaml_path) {
             yaw_ss << (i ? "," : "") << ndt_yaw_offsets_[i];
         }
         LOG(INFO) << "NDT initial-yaw candidates (deg): " << yaw_ss.str();
+        std::stringstream res_ss;
+        for (size_t i = 0; i < ndt_resolutions_.size(); ++i) {
+            res_ss << (i ? "," : "") << ndt_resolutions_[i];
+        }
+        LOG(INFO) << "NDT resolutions (m): " << res_ss.str()
+                  << " coarse_step=" << ndt_coarse_step_
+                  << " coarse_iters=" << ndt_coarse_iterations_;
     }
     delayed_last_miss_kf_ = -1;
     delayed_detection_ran_ = false;
@@ -610,17 +636,17 @@ std::vector<LoopCandidate> LoopClosing::ComputeForCandidateYaws(
 
     std::vector<double> scores(guess_transforms.size(), 0.0);
     CloudPtr output(new PointCloudType);
-    std::vector<double> res{10.0, 5.0, 2.0, 1.0};
     CloudPtr rough_map1, rough_map2;
 
-    for (auto& r : res) {
+    for (auto& r : ndt_resolutions_) {
         rough_map1 = VoxelGrid(submap_kf1, r * 0.1);
         rough_map2 = VoxelGrid(submap_kf2, r * 0.1);
         for (size_t gi = 0; gi < guess_transforms.size(); ++gi) {
             pcl::NormalDistributionsTransform<PointType, PointType> ndt;
             ndt.setTransformationEpsilon(0.05);
-            ndt.setStepSize(0.7);
-            ndt.setMaximumIterations(40);
+            const bool coarse = r > 10.0 + 1e-9;
+            ndt.setStepSize(coarse ? ndt_coarse_step_ : 0.7);
+            ndt.setMaximumIterations(coarse ? ndt_coarse_iterations_ : 40);
             ndt.setResolution(r);
             ndt.setInputTarget(rough_map1);
             ndt.setInputSource(rough_map2);

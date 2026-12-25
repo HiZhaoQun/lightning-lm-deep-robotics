@@ -147,6 +147,9 @@ class LoopClosing {
     bool delayed_include_ties_ = false;
     double delayed_chi2_max_ = 100000.0;  // loose sanity cap; chi2 stays diagnostic
     std::vector<double> ndt_yaw_offsets_{-10.0, 0.0, 10.0};  // query-level yaw candidates (deg)
+    std::vector<double> ndt_resolutions_{10.0, 5.0, 2.0, 1.0};  // NDT coarse-to-fine stages (m)
+    double ndt_coarse_step_ = 2.0;       // step size for stages coarser than 10m
+    int ndt_coarse_iterations_ = 100;    // iterations for stages coarser than 10m
     double near_xy_m_ = 10.0;                  // "near historical frame" XY radius (LIOPose XY, m)
     int near_history_loop_window_kf_ = 50;     // skip only if recent loop is within this window
     DelayedLoopQueue delayed_queue_;
