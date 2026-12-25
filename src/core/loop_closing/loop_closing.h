@@ -172,6 +172,12 @@ class LoopClosing {
     double final_loop_event_weight_ = 1.0;
     bool online_event_normalization_ = true;  // false: pure queue (L01)
     bool final_global_enabled_ = true;         // false: no final global (L01)
+    bool loop_surface_verify_enabled_ = false; // best1223-style loop surface support gate
+    double surface_voxel_ = 0.30;
+    double surface_inlier_dist_ = 0.40;
+    double surface_min_overlap_ = 0.55;
+    double surface_max_median_ = 0.25;
+    int surface_min_inliers_ = 50;
     bool final_global_done_ = false;
 };
 

@@ -17,6 +17,7 @@
 #include "utils/pointcloud_utils.h"
 
 #include <pcl/common/transforms.h>
+#include <pcl/kdtree/kdtree_flann.h>
 #include <pcl/registration/ndt.h>
 
 #include "core/opti_algo/algo_select.h"
@@ -86,6 +87,14 @@ void LoopClosing::Init(const std::string yaml_path) {
     if (const char* v = std::getenv("LIGHTNING_FINAL_GLOBAL")) {
         final_global_enabled_ = std::atoi(v) > 0;
     }
+    if (const char* v = std::getenv("LIGHTNING_SURFACE_VERIFY")) {
+        loop_surface_verify_enabled_ = std::atoi(v) > 0;
+    }
+    if (const char* v = std::getenv("LIGHTNING_SURFACE_VOXEL")) surface_voxel_ = std::max(0.05, std::atof(v));
+    if (const char* v = std::getenv("LIGHTNING_SURFACE_INLIER_DIST")) surface_inlier_dist_ = std::max(0.05, std::atof(v));
+    if (const char* v = std::getenv("LIGHTNING_SURFACE_MIN_OVERLAP")) surface_min_overlap_ = std::atof(v);
+    if (const char* v = std::getenv("LIGHTNING_SURFACE_MAX_MEDIAN")) surface_max_median_ = std::atof(v);
+    if (const char* v = std::getenv("LIGHTNING_SURFACE_MIN_INLIERS")) surface_min_inliers_ = std::max(0, std::atoi(v));
     ndt_yaw_offsets_.clear();
     if (const char* v = std::getenv("LIGHTNING_NDT_YAW_OFFSETS")) {
         std::stringstream ss(v);
@@ -152,6 +161,10 @@ void LoopClosing::Init(const std::string yaml_path) {
                   << " near_history_loop_window_kf=" << near_history_loop_window_kf_
                   << " online_event_normalization=" << online_event_normalization_
                   << " final_global_enabled=" << final_global_enabled_
+                  << " loop_surface_verify=" << loop_surface_verify_enabled_
+                  << " surface(voxel=" << surface_voxel_ << ",inlier=" << surface_inlier_dist_
+                  << ",min_overlap=" << surface_min_overlap_ << ",max_median=" << surface_max_median_
+                  << ",min_inliers=" << surface_min_inliers_ << ")"
                   << " final_loop_event_weight=" << final_loop_event_weight_;
     }
 
@@ -657,10 +670,79 @@ std::vector<LoopCandidate> LoopClosing::ComputeForCandidateYaws(
         }
     }
 
+    // best1223-style surface-support verification.  NDT's transformation
+    // probability can be high on wall-only / repetitive geometry; require the
+    // aligned query cloud to actually lie close to target surfaces before the
+    // candidate may pass the high-score gate.
+    std::vector<double> surf_overlap(guess_transforms.size(), 0.0);
+    std::vector<double> surf_median(guess_transforms.size(), 0.0);
+    std::vector<int> surf_inliers(guess_transforms.size(), 0);
+    std::vector<bool> surf_pass(guess_transforms.size(), true);
+    if (loop_surface_verify_enabled_) {
+        CloudPtr verify_target = VoxelGrid(submap_kf1, surface_voxel_);
+        CloudPtr verify_source = VoxelGrid(submap_kf2, surface_voxel_);
+        bool cloud_ok = verify_target->size() > 30 && verify_source->size() > 30;
+        if (!cloud_ok) {
+            LOG(INFO) << "loop surface verify skipped: target_pts=" << verify_target->size()
+                      << " source_pts=" << verify_source->size() << " (need >30)";
+        }
+        for (size_t gi = 0; gi < guess_transforms.size(); ++gi) {
+            const double raw_score = scores[gi];
+            if (raw_score <= options_.ndt_score_th_) {
+                surf_pass[gi] = true;  // below score gate anyway; no need for KD pass
+                continue;
+            }
+            if (!cloud_ok) {
+                surf_pass[gi] = false;
+                scores[gi] = 0.0;
+                LOG(INFO) << "loop surface verify a=" << c.idx1_ << " q=" << c.idx2_
+                          << " yaw=" << yaw_deg_list[gi] << " raw_score=" << raw_score
+                          << " overlap=0 median=0 inliers=0 pass=0 (small clouds)";
+                continue;
+            }
+            CloudPtr aligned(new PointCloudType);
+            pcl::transformPointCloud(*verify_source, *aligned, guess_transforms[gi]);
+            pcl::KdTreeFLANN<PointType> tree;
+            tree.setInputCloud(verify_target);
+            std::vector<int> nn(1);
+            std::vector<float> d2(1);
+            std::vector<float> dists;
+            dists.reserve(aligned->size());
+            for (const auto& pt : *aligned) {
+                if (tree.nearestKSearch(pt, 1, nn, d2) > 0) dists.push_back(std::sqrt(d2[0]));
+            }
+            double overlap = 0.0, median = 0.0;
+            int inliers = 0;
+            if (!dists.empty()) {
+                std::sort(dists.begin(), dists.end());
+                inliers = static_cast<int>(std::count_if(dists.begin(), dists.end(),
+                    [this](float d) { return d <= surface_inlier_dist_; }));
+                overlap = static_cast<double>(inliers) / static_cast<double>(dists.size());
+                median = dists[dists.size() / 2];
+            }
+            surf_overlap[gi] = overlap;
+            surf_median[gi] = median;
+            surf_inliers[gi] = inliers;
+            const bool ok = (overlap >= surface_min_overlap_ &&
+                             median <= surface_max_median_ &&
+                             inliers >= surface_min_inliers_);
+            surf_pass[gi] = ok;
+            if (!ok) scores[gi] = 0.0;
+            LOG(INFO) << "loop surface verify a=" << c.idx1_ << " q=" << c.idx2_
+                      << " yaw=" << yaw_deg_list[gi] << " raw_score=" << raw_score
+                      << " overlap=" << overlap << " median=" << median
+                      << " inliers=" << inliers << " pass=" << (ok ? 1 : 0);
+        }
+    }
+
     out.reserve(yaw_deg_list.size());
     for (size_t gi = 0; gi < yaw_deg_list.size(); ++gi) {
         LoopCandidate o = c;
         o.ndt_score_ = scores[gi];
+        o.overlap_ = surf_overlap[gi];
+        o.surface_median_ = surf_median[gi];
+        o.surface_inliers_ = surf_inliers[gi];
+        o.surface_pass_ = surf_pass[gi];
         Mat4d T = guess_transforms[gi].cast<double>();
         Quatd q(T.block<3, 3>(0, 0));
         q.normalize();
