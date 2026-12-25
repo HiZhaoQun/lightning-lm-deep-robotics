@@ -87,6 +87,11 @@ void LoopClosing::Init(const std::string yaml_path) {
     if (const char* v = std::getenv("LIGHTNING_FINAL_GLOBAL")) {
         final_global_enabled_ = std::atoi(v) > 0;
     }
+    if (const char* v = std::getenv("LIGHTNING_PERSISTENT_GROUP")) persistent_group_enabled_ = std::atoi(v) > 0;
+    if (const char* v = std::getenv("LIGHTNING_PERSISTENT_MIN_EVENTS")) persistent_min_events_ = std::max(1, std::atoi(v));
+    if (const char* v = std::getenv("LIGHTNING_PERSISTENT_WINDOW")) persistent_window_kf_ = std::max(1, std::atoi(v));
+    if (const char* v = std::getenv("LIGHTNING_PERSISTENT_MAX_TRANS")) persistent_max_trans_ = std::max(0.05, std::atof(v));
+    if (const char* v = std::getenv("LIGHTNING_PERSISTENT_MAX_ROT")) persistent_max_rot_deg_ = std::max(0.1, std::atof(v));
     if (const char* v = std::getenv("LIGHTNING_SURFACE_VERIFY")) {
         loop_surface_verify_enabled_ = std::atoi(v) > 0;
     }
@@ -1194,16 +1199,128 @@ void LoopClosing::RunFinalGlobalOptimization() {
     LOG(INFO) << "FINAL_GLOBAL begin: kfs=" << kf_vert_.size() << "/" << all_keyframes_.size()
               << " loop_edges=" << edge_loops_.size()
               << " submission_groups=" << delayed_submission_groups_.size()
-              << " event_weight=" << event_weight;
+              << " event_weight=" << event_weight
+              << " persistent_group=" << persistent_group_enabled_
+              << " min_events=" << persistent_min_events_ << " window_kf=" << persistent_window_kf_
+              << " max_trans=" << persistent_max_trans_ << " max_rot_deg=" << persistent_max_rot_deg_;
 
     // Every submitted event gets the SAME total loop weight, independent of
     // how many dense candidates it submitted.  This matches the verified
     // "all loops are correct" assumption: repeated dense constraints are
     // correlated, so 205 edges from one event must not be 205x stronger than
     // 5 edges from another event.
+    const int n_groups = static_cast<int>(delayed_submission_groups_.size());
+    std::vector<bool> group_accepted(n_groups, false);
+    for (int i = 0; i < n_groups; ++i) {
+        for (const auto& e : delayed_submission_groups_[i].edges) {
+            if (e && e->Level() == 0) { group_accepted[i] = true; break; }
+        }
+    }
+    std::vector<bool> group_selected(n_groups, true);
+    if (persistent_group_enabled_) {
+        for (int i = 0; i < n_groups; ++i) group_selected[i] = group_accepted[i];
+        // Persistent evidence: trailing consecutive rejected groups after the
+        // last accepted group.  Require min event count / span and pairwise
+        // LIOPose Tij consistency; only the largest consistent component is
+        // re-admitted to the final global batch.
+        int end = n_groups - 1;
+        while (end >= 0 && group_accepted[end]) --end;
+        int first = end;
+        while (first >= 0 && !group_accepted[first]) --first;
+        ++first;
+        const int count = end - first + 1;
+        const int span = count > 1 ? delayed_submission_groups_[end].submission_kf -
+                                         delayed_submission_groups_[first].submission_kf : 0;
+        LOG(INFO) << "PERSISTENT begin: trailing rejected groups=" << count
+                  << " first_kf=" << (count ? delayed_submission_groups_[first].submission_kf : -1)
+                  << " last_kf=" << (count ? delayed_submission_groups_[end].submission_kf : -1)
+                  << " span=" << span
+                  << " min_events=" << persistent_min_events_ << " window=" << persistent_window_kf_;
+        if (count >= persistent_min_events_ && span <= persistent_window_kf_) {
+            std::vector<std::shared_ptr<miao::EdgeSE3>> reps;
+            std::vector<int> rep_groups;
+            for (int i = first; i <= end; ++i) {
+                std::shared_ptr<miao::EdgeSE3> best;
+                double best_chi2 = std::numeric_limits<double>::infinity();
+                for (const auto& e : delayed_submission_groups_[i].edges) {
+                    if (!e) continue;
+                    const double c2 = e->Chi2();
+                    if (std::isfinite(c2) && c2 < best_chi2) { best = e; best_chi2 = c2; }
+                }
+                if (best) {
+                    reps.push_back(best);
+                    rep_groups.push_back(i);
+                    LOG(INFO) << "PERSISTENT rep group=" << i
+                              << " sub_kf=" << delayed_submission_groups_[i].submission_kf
+                              << " a=" << best->GetVertex(0)->GetId()
+                              << " q=" << best->GetVertex(1)->GetId()
+                              << " chi2=" << best_chi2;
+                }
+            }
+            const int nr = static_cast<int>(reps.size());
+            auto lio_pose = [&](int id) { return all_keyframes_.at(id)->GetLIOPose(); };
+            auto pair_consistent = [&](const std::shared_ptr<miao::EdgeSE3>& e1,
+                                       const std::shared_ptr<miao::EdgeSE3>& e2,
+                                       double& dt, double& dr) {
+                const SE3 T1 = e1->GetMeasurement();
+                const SE3 T2 = e2->GetMeasurement();
+                const int a1 = e1->GetVertex(0)->GetId(), q1 = e1->GetVertex(1)->GetId();
+                const int a2 = e2->GetVertex(0)->GetId(), q2 = e2->GetVertex(1)->GetId();
+                const SE3 T_a1_a2 = lio_pose(a1).inverse() * lio_pose(a2);
+                const SE3 T_pred_q1q2 = T1.inverse() * T_a1_a2 * T2;
+                const SE3 T_odom_q1q2 = lio_pose(q1).inverse() * lio_pose(q2);
+                const SE3 diff = T_odom_q1q2.inverse() * T_pred_q1q2;
+                dt = diff.translation().norm();
+                dr = diff.so3().log().norm() * 180.0 / M_PI;
+                return dt <= persistent_max_trans_ && dr <= persistent_max_rot_deg_;
+            };
+            std::vector<int> parent(nr); for (int i = 0; i < nr; ++i) parent[i] = i;
+            std::function<int(int)> find = [&](int x) { return parent[x] == x ? x : parent[x] = find(parent[x]); };
+            int consistent_pairs = 0, total_pairs = 0;
+            for (int i = 0; i < nr; ++i) {
+                for (int j = i + 1; j < nr; ++j) {
+                    double dt = 0, dr = 0; ++total_pairs;
+                    const bool ok = pair_consistent(reps[i], reps[j], dt, dr);
+                    if (ok) { ++consistent_pairs; const int pi = find(i), pj = find(j); if (pi != pj) parent[pi] = pj; }
+                    LOG(INFO) << "PERSISTENT pair " << i << "-" << j
+                              << " dt=" << dt << " dr=" << dr << " ok=" << (ok ? 1 : 0);
+                }
+            }
+            std::map<int, std::vector<int>> comps;
+            for (int i = 0; i < nr; ++i) comps[find(i)].push_back(i);
+            int best_key = -1; size_t best_size = 0;
+            for (const auto& kv : comps) if (kv.second.size() > best_size) { best_size = kv.second.size(); best_key = kv.first; }
+            LOG(INFO) << "PERSISTENT consistency: reps=" << nr << " pairs=" << consistent_pairs
+                      << "/" << total_pairs << " largest_component=" << best_size
+                      << " components=" << comps.size();
+            if (best_size >= static_cast<size_t>(persistent_min_events_)) {
+                for (int idx : comps[best_key]) {
+                    const int gi = rep_groups[idx];
+                    group_selected[gi] = true;
+                    LOG(INFO) << "PERSISTENT selected group=" << gi
+                              << " sub_kf=" << delayed_submission_groups_[gi].submission_kf
+                              << " edges=" << delayed_submission_groups_[gi].edges.size();
+                }
+            } else {
+                LOG(INFO) << "PERSISTENT rejected: largest component " << best_size
+                          << " < min_events " << persistent_min_events_;
+            }
+        } else {
+            LOG(INFO) << "PERSISTENT rejected: count=" << count << " span=" << span;
+        }
+    }
+    size_t selected_groups = 0;
+    for (int i = 0; i < n_groups; ++i) if (group_selected[i]) ++selected_groups;
+    LOG(INFO) << "FINAL_GLOBAL selected_groups=" << selected_groups << "/" << n_groups;
     std::map<const miao::EdgeSE3*, double> edge_weight;
     size_t grouped_edges = 0;
-    for (const auto& g : delayed_submission_groups_) {
+    for (int gi = 0; gi < n_groups; ++gi) {
+        const auto& g = delayed_submission_groups_[gi];
+        if (!group_selected[gi]) {
+            LOG(INFO) << "FINAL_GLOBAL group sub_kf=" << g.submission_kf
+                      << " edges=" << g.edges.size() << " selected=0";
+            continue;
+        }
         if (g.edges.empty()) continue;
         const double per_edge = event_weight / static_cast<double>(g.edges.size());
         for (const auto& e : g.edges) {
@@ -1214,7 +1331,7 @@ void LoopClosing::RunFinalGlobalOptimization() {
         }
         LOG(INFO) << "FINAL_GLOBAL group sub_kf=" << g.submission_kf
                   << " edges=" << g.edges.size() << " weight_per_edge=" << per_edge
-                  << " event_total=" << event_weight;
+                  << " event_total=" << event_weight << " selected=1";
     }
     const double fallback_weight = event_weight / std::max<size_t>(1, edge_loops_.size());
     size_t ungrouped_edges = 0;
@@ -1226,15 +1343,15 @@ void LoopClosing::RunFinalGlobalOptimization() {
     }
     LOG(INFO) << "FINAL_GLOBAL grouped_edges=" << grouped_edges
               << " ungrouped_edges=" << ungrouped_edges
-              << " total_loop_weight=" << event_weight * delayed_submission_groups_.size()
+              << " total_loop_weight=" << event_weight * selected_groups
               << " fallback_weight=" << fallback_weight;
 
     auto prepare_edges = [&]() {
         for (const auto& e : edge_loops_) {
             auto it = edge_weight.find(e.get());
-            const double w = it == edge_weight.end() ? fallback_weight : it->second;
-            e->SetLevel(0);  // all correct loops are re-included, including previously outliered
-            e->SetInformation(info_loops_ * w);
+            const bool selected = it != edge_weight.end();
+            e->SetLevel(selected ? 0 : 1);
+            if (selected) e->SetInformation(info_loops_ * it->second);
         }
     };
     auto set_robust = [&](double delta) {

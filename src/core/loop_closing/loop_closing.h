@@ -173,6 +173,11 @@ class LoopClosing {
     double final_loop_event_weight_ = 1.0;
     bool online_event_normalization_ = true;  // false: pure queue (L01)
     bool final_global_enabled_ = true;         // false: no final global (L01)
+    bool persistent_group_enabled_ = false;    // final global: only accepted + persistent rejected block
+    int persistent_min_events_ = 3;
+    int persistent_window_kf_ = 40;
+    double persistent_max_trans_ = 3.0;
+    double persistent_max_rot_deg_ = 10.0;
     bool loop_surface_verify_enabled_ = false; // best1223-style loop surface support gate
     bool delayed_top3_corrob_enabled_ = false; // top3 anchor IDs + per-query >=2 anchor corroboration
     double surface_voxel_ = 0.30;
