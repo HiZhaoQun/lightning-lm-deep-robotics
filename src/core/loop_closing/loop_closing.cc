@@ -93,6 +93,10 @@ void LoopClosing::Init(const std::string yaml_path) {
     if (const char* v = std::getenv("LIGHTNING_TOP3_CORROB")) {
         delayed_top3_corrob_enabled_ = std::atoi(v) > 0;
     }
+    // Applies to BOTH Cauchy delta and outlier chi2 threshold in this code.
+    if (const char* v = std::getenv("LIGHTNING_RK_LOOP_TH")) {
+        options_.rk_loop_th_ = std::max(0.0, std::atof(v));
+    }
     if (const char* v = std::getenv("LIGHTNING_SURFACE_VOXEL")) surface_voxel_ = std::max(0.05, std::atof(v));
     if (const char* v = std::getenv("LIGHTNING_SURFACE_INLIER_DIST")) surface_inlier_dist_ = std::max(0.05, std::atof(v));
     if (const char* v = std::getenv("LIGHTNING_SURFACE_MIN_OVERLAP")) surface_min_overlap_ = std::atof(v);
@@ -166,6 +170,7 @@ void LoopClosing::Init(const std::string yaml_path) {
                   << " final_global_enabled=" << final_global_enabled_
                   << " loop_surface_verify=" << loop_surface_verify_enabled_
                   << " delayed_top3_corrob=" << delayed_top3_corrob_enabled_
+                  << " rk_loop_th=" << options_.rk_loop_th_
                   << " surface(voxel=" << surface_voxel_ << ",inlier=" << surface_inlier_dist_
                   << ",min_overlap=" << surface_min_overlap_ << ",max_median=" << surface_max_median_
                   << ",min_inliers=" << surface_min_inliers_ << ")"
