@@ -90,6 +90,9 @@ void LoopClosing::Init(const std::string yaml_path) {
     if (const char* v = std::getenv("LIGHTNING_SURFACE_VERIFY")) {
         loop_surface_verify_enabled_ = std::atoi(v) > 0;
     }
+    if (const char* v = std::getenv("LIGHTNING_TOP3_CORROB")) {
+        delayed_top3_corrob_enabled_ = std::atoi(v) > 0;
+    }
     if (const char* v = std::getenv("LIGHTNING_SURFACE_VOXEL")) surface_voxel_ = std::max(0.05, std::atof(v));
     if (const char* v = std::getenv("LIGHTNING_SURFACE_INLIER_DIST")) surface_inlier_dist_ = std::max(0.05, std::atof(v));
     if (const char* v = std::getenv("LIGHTNING_SURFACE_MIN_OVERLAP")) surface_min_overlap_ = std::atof(v);
@@ -162,6 +165,7 @@ void LoopClosing::Init(const std::string yaml_path) {
                   << " online_event_normalization=" << online_event_normalization_
                   << " final_global_enabled=" << final_global_enabled_
                   << " loop_surface_verify=" << loop_surface_verify_enabled_
+                  << " delayed_top3_corrob=" << delayed_top3_corrob_enabled_
                   << " surface(voxel=" << surface_voxel_ << ",inlier=" << surface_inlier_dist_
                   << ",min_overlap=" << surface_min_overlap_ << ",max_median=" << surface_max_median_
                   << ",min_inliers=" << surface_min_inliers_ << ")"
@@ -326,6 +330,149 @@ void LoopClosing::PruneDelayedCache() {
     LOG(INFO) << "delayed cache pruned: live_queries=" << live_queries.size()
               << " cache_entries=" << delayed_cache_.size()
               << " rejected_pairs=" << delayed_rejected_pairs_.size();
+}
+
+bool LoopClosing::RunDelayedTop3CorroborationSearch(std::vector<LoopCandidate>& accepted) {
+    accepted.clear();
+    if (delayed_queue_.frames.empty()) return false;
+
+    // Queue-level anchor-ID votes (not ID/10 bins, no radius expansion):
+    // every queued frame votes once for each of its unique high-score anchors.
+    std::map<int, int> anchor_votes;
+    for (const auto& ev : delayed_queue_.frames) {
+        std::set<int> unique_anchors;
+        for (int a : ev.high_score_anchors) {
+            if (a < 0 || a >= ev.query_id) continue;
+            if (ev.query_id - a < options_.closest_id_th_) continue;
+            unique_anchors.insert(a);
+        }
+        for (int a : unique_anchors) ++anchor_votes[a];
+    }
+    if (anchor_votes.empty()) {
+        LOG(INFO) << "delayed top3: empty anchor votes";
+        return false;
+    }
+    std::vector<std::pair<int, int>> ranked;  // (anchor, votes)
+    for (const auto& kv : anchor_votes) ranked.push_back({kv.first, kv.second});
+    std::sort(ranked.begin(), ranked.end(), [](const auto& x, const auto& y) {
+        if (x.second != y.second) return x.second > y.second;
+        return x.first < y.first;
+    });
+    const int k = std::min(3, static_cast<int>(ranked.size()));
+    std::vector<int> top_anchors;
+    for (int i = 0; i < k; ++i) top_anchors.push_back(ranked[i].first);
+    std::stringstream vote_ss, anchor_ss;
+    for (size_t i = 0; i < ranked.size(); ++i) {
+        if (i) vote_ss << ",";
+        vote_ss << ranked[i].first << ":" << ranked[i].second;
+    }
+    for (size_t i = 0; i < top_anchors.size(); ++i) {
+        if (i) anchor_ss << ";";
+        anchor_ss << top_anchors[i];
+    }
+    LOG(INFO) << "delayed top3 anchors=" << anchor_ss.str()
+              << " votes=" << vote_ss.str() << " queue_frames=" << delayed_queue_.frames.size();
+
+    int score_pass = 0;
+    int chi2_cap_filtered = 0;
+    int rejected_skipped = 0;
+    int corroborated_queries = 0;
+    int dropped_queries = 0;
+    int kept_candidates = 0;
+    for (const auto& ev : delayed_queue_.frames) {
+        const int q = ev.query_id;
+        const double chosen_yaw_deg = ev.best_yaw_deg;
+        struct PassedCandidate {
+            LoopCandidate c;
+            double chi2 = 0.0;
+            double res_t = 0.0;
+            double res_r = 0.0;
+        };
+        std::vector<PassedCandidate> passed;
+
+        // At most one candidate per (top3 anchor, query); top_anchors are
+        // distinct anchor IDs, so passed.size() is the distinct-anchor support.
+        for (int a : top_anchors) {
+            if (a < 0 || a >= q) {
+                LOG(INFO) << "delayed top3 skip a=" << a << " q=" << q << " reason=anchor_not_old";
+                continue;
+            }
+            if (q - a < options_.closest_id_th_) {
+                LOG(INFO) << "delayed top3 skip a=" << a << " q=" << q << " reason=closest_id_th";
+                continue;
+            }
+            const auto key = std::make_pair(a, q);
+            if (delayed_rejected_pairs_.count(key)) {
+                ++rejected_skipped;
+                LOG(INFO) << "delayed top3 skip a=" << a << " q=" << q << " reason=blacklisted_pair";
+                continue;
+            }
+            LoopCandidate c(a, q);
+            auto it = delayed_cache_.find(key);
+            if (it != delayed_cache_.end()) {
+                c = it->second;
+            } else {
+                ComputeForCandidateAtYaw(c, chosen_yaw_deg);
+                delayed_cache_[key] = c;
+            }
+            if (c.ndt_score_ <= options_.ndt_score_th_) {
+                LOG(INFO) << "delayed top3 a=" << a << " q=" << q
+                          << " score=" << c.ndt_score_ << " kept=0 reason=score_gate";
+                continue;
+            }
+            ++score_pass;
+
+            const auto kf1 = all_keyframes_.at(static_cast<size_t>(a));
+            const auto kf2 = all_keyframes_.at(static_cast<size_t>(q));
+            const SE3 rel_opt = kf1->GetOptPose().inverse() * kf2->GetOptPose();
+            const SE3 delta = c.Tij_.inverse() * rel_opt;
+            Eigen::Matrix<double, 6, 1> edge_error;
+            edge_error.head<3>() = delta.translation();
+            edge_error.tail<3>() = delta.so3().unit_quaternion().coeffs().head<3>();
+            const double chi2 = edge_error.dot(info_loops_ * edge_error);
+            const double res_t = delta.translation().norm();
+            const double res_r = delta.so3().log().norm() * 180.0 / M_PI;
+            const bool cap_ok =
+                std::isfinite(chi2) && (delayed_chi2_max_ <= 0.0 || chi2 <= delayed_chi2_max_);
+            if (!cap_ok) ++chi2_cap_filtered;
+            LOG(INFO) << "delayed top3 a=" << a << " q=" << q
+                      << " score=" << c.ndt_score_ << " yaw_deg=" << chosen_yaw_deg
+                      << " chi2=" << chi2 << " res_t=" << res_t << " res_r_deg=" << res_r
+                      << " chi2_max=" << delayed_chi2_max_
+                      << " kept=" << (cap_ok ? 1 : 0);
+            if (cap_ok) {
+                PassedCandidate pc;
+                pc.c = c;
+                pc.chi2 = chi2;
+                pc.res_t = res_t;
+                pc.res_r = res_r;
+                passed.push_back(pc);
+            }
+        }
+
+        const int support = static_cast<int>(passed.size());
+        const bool corroborated = support >= 2;  // two distinct anchors for same query
+        if (corroborated) {
+            ++corroborated_queries;
+            for (auto& pc : passed) accepted.push_back(pc.c);
+            kept_candidates += support;
+        } else {
+            ++dropped_queries;
+        }
+        LOG(INFO) << "delayed top3 corroboration q=" << q << " support=" << support
+                  << "/" << top_anchors.size() << " kept=" << (corroborated ? 1 : 0)
+                  << " submitted=" << (corroborated ? support : 0);
+    }
+
+    LOG(INFO) << "delayed top3 summary: top_anchors=" << top_anchors.size()
+              << " score_pass=" << score_pass
+              << " corroborated_queries=" << corroborated_queries
+              << " dropped_queries=" << dropped_queries
+              << " submitted=" << accepted.size()
+              << " chi2_cap_filtered=" << chi2_cap_filtered
+              << " rejected_pair_skips=" << rejected_skipped
+              << " chi2_max=" << delayed_chi2_max_;
+    return !accepted.empty();
 }
 
 bool LoopClosing::RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored,
@@ -546,7 +693,10 @@ void LoopClosing::ComputeLoopCandidates() {
     delayed_scan_pending_ = false;
 
     std::vector<LoopCandidate> accepted;
-    if (RunDelayedDenseSearch(scored, accepted) && !accepted.empty()) {
+    const bool dense_ok = delayed_top3_corrob_enabled_
+                              ? RunDelayedTop3CorroborationSearch(accepted)
+                              : RunDelayedDenseSearch(scored, accepted);
+    if (dense_ok && !accepted.empty()) {
         // Multi-submit: all dense score>0.6 candidates go to the original
         // Cauchy/outlier backend.  Queue stays live until backend accepts.
         delayed_pending_submit_ = true;

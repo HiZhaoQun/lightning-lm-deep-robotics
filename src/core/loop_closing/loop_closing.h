@@ -113,6 +113,7 @@ class LoopClosing {
     void PruneDelayedCache();
     bool RunDelayedDenseSearch(const std::vector<LoopCandidate>& scored,
                                std::vector<LoopCandidate>& accepted);
+    bool RunDelayedTop3CorroborationSearch(std::vector<LoopCandidate>& accepted);
 
     /// 优化位姿
     void PoseOptimization();
@@ -173,6 +174,7 @@ class LoopClosing {
     bool online_event_normalization_ = true;  // false: pure queue (L01)
     bool final_global_enabled_ = true;         // false: no final global (L01)
     bool loop_surface_verify_enabled_ = false; // best1223-style loop surface support gate
+    bool delayed_top3_corrob_enabled_ = false; // top3 anchor IDs + per-query >=2 anchor corroboration
     double surface_voxel_ = 0.30;
     double surface_inlier_dist_ = 0.40;
     double surface_min_overlap_ = 0.55;
