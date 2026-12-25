@@ -58,7 +58,7 @@ void LoopClosing::Init(const std::string yaml_path) {
         options_.loop_kf_gap_ = yaml.GetValue<int>("loop_closing", "loop_kf_gap");
         options_.loop_retry_kf_gap_ =
             YAML::LoadFile(yaml_path)["loop_closing"]["loop_retry_kf_gap"].as<int>(5);
-        if (options_.loop_retry_kf_gap_ < 1) throw std::invalid_argument("loop_retry_kf_gap must be positive");
+        if (options_.loop_retry_kf_gap_ < 0) throw std::invalid_argument("loop_retry_kf_gap must be non-negative (0 = no retry gap)");
         options_.min_id_interval_ = yaml.GetValue<int>("loop_closing", "min_id_interval");
         options_.closest_id_th_ = yaml.GetValue<int>("loop_closing", "closest_id_th");
         options_.max_range_ = yaml.GetValue<double>("loop_closing", "max_range");
