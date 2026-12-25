@@ -1239,12 +1239,24 @@ void LoopClosing::RunFinalGlobalOptimization() {
         if (count >= persistent_min_events_ && span <= persistent_window_kf_) {
             std::vector<std::shared_ptr<miao::EdgeSE3>> reps;
             std::vector<int> rep_groups;
+            // Recompute raw chi2 at the current OptPose; e->Chi2() can be stale
+            // for rejected edges after rollback/re-optimization.
+            auto raw_chi2_at_current = [&](const std::shared_ptr<miao::EdgeSE3>& e) {
+                const int a = e->GetVertex(0)->GetId(), q = e->GetVertex(1)->GetId();
+                const SE3 rel_opt = all_keyframes_.at(a)->GetOptPose().inverse() *
+                                    all_keyframes_.at(q)->GetOptPose();
+                const SE3 delta = e->GetMeasurement().inverse() * rel_opt;
+                Eigen::Matrix<double, 6, 1> err;
+                err.head<3>() = delta.translation();
+                err.tail<3>() = delta.so3().unit_quaternion().coeffs().head<3>();
+                return err.dot(info_loops_ * err);
+            };
             for (int i = first; i <= end; ++i) {
                 std::shared_ptr<miao::EdgeSE3> best;
                 double best_chi2 = std::numeric_limits<double>::infinity();
                 for (const auto& e : delayed_submission_groups_[i].edges) {
                     if (!e) continue;
-                    const double c2 = e->Chi2();
+                    const double c2 = raw_chi2_at_current(e);
                     if (std::isfinite(c2) && c2 < best_chi2) { best = e; best_chi2 = c2; }
                 }
                 if (best) {
