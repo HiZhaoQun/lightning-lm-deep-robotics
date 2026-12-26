@@ -92,6 +92,26 @@ void LoopClosing::Init(const std::string yaml_path) {
     if (const char* v = std::getenv("LIGHTNING_PERSISTENT_WINDOW")) persistent_window_kf_ = std::max(1, std::atoi(v));
     if (const char* v = std::getenv("LIGHTNING_PERSISTENT_MAX_TRANS")) persistent_max_trans_ = std::max(0.05, std::atof(v));
     if (const char* v = std::getenv("LIGHTNING_PERSISTENT_MAX_ROT")) persistent_max_rot_deg_ = std::max(0.1, std::atof(v));
+    if (const char* v = std::getenv("LIGHTNING_LOCAL_LOOP_BA")) local_loop_ba_enabled_ = std::atoi(v) > 0;
+    if (const char* v = std::getenv("LIGHTNING_LOCAL_CONTINUOUS")) local_loop_ba_options_.continuous_loop_window = std::atoi(v) > 0;
+    if (const char* v = std::getenv("LIGHTNING_LOCAL_FIX_ANCHOR")) local_loop_ba_options_.fix_anchor_window = std::atoi(v) > 0;
+    if (const char* v = std::getenv("LIGHTNING_LOCAL_ANCHOR_MAP_OPTPOSE")) local_loop_ba_options_.anchor_map_use_optpose = std::atoi(v) > 0;
+    if (const char* v = std::getenv("LIGHTNING_FINAL_FORCE_LIO")) final_force_lio_ = std::atoi(v) > 0;
+    if (const char* v = std::getenv("LIGHTNING_LOCAL_ANCHOR_PAD")) local_loop_ba_options_.anchor_pad = std::max(0, std::atoi(v));
+    if (const char* v = std::getenv("LIGHTNING_LOCAL_QUERY_PAD_BEFORE")) local_loop_ba_options_.query_pad_before = std::max(0, std::atoi(v));
+    if (const char* v = std::getenv("LIGHTNING_LOCAL_QUERY_PAD_AFTER")) local_loop_ba_options_.query_pad_after = std::max(0, std::atoi(v));
+    if (const char* v = std::getenv("LIGHTNING_LOCAL_TEMPORAL_STRIDE")) local_loop_ba_options_.temporal_stride = std::max(1, std::atoi(v));
+    if (const char* v = std::getenv("LIGHTNING_LOCAL_GICP_VOXEL")) local_loop_ba_options_.voxel = std::max(0.05, std::atof(v));
+    if (const char* v = std::getenv("LIGHTNING_LOCAL_GICP_MAXCORR")) local_loop_ba_options_.gicp_max_corr = std::max(0.1, std::atof(v));
+    if (const char* v = std::getenv("LIGHTNING_LOCAL_GICP_ITERS")) local_loop_ba_options_.gicp_max_iters = std::max(5, std::atoi(v));
+    if (const char* v = std::getenv("LIGHTNING_LOCAL_GICP_MIN_INLIER")) local_loop_ba_options_.gicp_min_inlier_ratio = std::max(0.0, std::atof(v));
+    if (const char* v = std::getenv("LIGHTNING_LOCAL_GICP_MAX_MEDIAN")) local_loop_ba_options_.gicp_max_median = std::max(0.01, std::atof(v));
+    if (const char* v = std::getenv("LIGHTNING_LOCAL_W_ODOM")) local_loop_ba_options_.w_odom = std::max(0.0, std::atof(v));
+    if (const char* v = std::getenv("LIGHTNING_LOCAL_W_TEMPORAL_GEO")) local_loop_ba_options_.w_temporal_geo = std::max(0.0, std::atof(v));
+    if (const char* v = std::getenv("LIGHTNING_LOCAL_W_CROSS_GEO")) local_loop_ba_options_.w_cross_geo = std::max(0.0, std::atof(v));
+    if (const char* v = std::getenv("LIGHTNING_LOCAL_W_LOOP")) local_loop_ba_options_.w_loop = std::max(0.0, std::atof(v));
+    if (const char* v = std::getenv("LIGHTNING_LOCAL_W_PERSIST")) local_loop_ba_options_.w_persist = std::max(0.0, std::atof(v));
+    if (const char* v = std::getenv("LIGHTNING_LOCAL_OPT_ITERS")) local_loop_ba_options_.optimize_iters = std::max(5, std::atoi(v));
     if (const char* v = std::getenv("LIGHTNING_SURFACE_VERIFY")) {
         loop_surface_verify_enabled_ = std::atoi(v) > 0;
     }
@@ -1209,6 +1229,7 @@ void LoopClosing::RunFinalGlobalOptimization() {
     // "all loops are correct" assumption: repeated dense constraints are
     // correlated, so 205 edges from one event must not be 205x stronger than
     // 5 edges from another event.
+    final_selected_loops_.clear();
     const int n_groups = static_cast<int>(delayed_submission_groups_.size());
     std::vector<bool> group_accepted(n_groups, false);
     for (int i = 0; i < n_groups; ++i) {
@@ -1217,6 +1238,7 @@ void LoopClosing::RunFinalGlobalOptimization() {
         }
     }
     std::vector<bool> group_selected(n_groups, true);
+    std::set<int> persistent_selected_groups;
     if (persistent_group_enabled_) {
         for (int i = 0; i < n_groups; ++i) group_selected[i] = group_accepted[i];
         // Persistent evidence: trailing consecutive rejected groups after the
@@ -1309,6 +1331,7 @@ void LoopClosing::RunFinalGlobalOptimization() {
                 for (int idx : comps[best_key]) {
                     const int gi = rep_groups[idx];
                     group_selected[gi] = true;
+                    persistent_selected_groups.insert(gi);
                     LOG(INFO) << "PERSISTENT selected group=" << gi
                               << " sub_kf=" << delayed_submission_groups_[gi].submission_kf
                               << " edges=" << delayed_submission_groups_[gi].edges.size();
@@ -1339,6 +1362,19 @@ void LoopClosing::RunFinalGlobalOptimization() {
             if (e) {
                 edge_weight[e.get()] = per_edge;
                 ++grouped_edges;
+                LocalLoopConstraint rec;
+                rec.a = e->GetVertex(0)->GetId();
+                rec.q = e->GetVertex(1)->GetId();
+                rec.group = gi;
+                rec.submission_kf = g.submission_kf;
+                rec.T_aq = e->GetMeasurement();
+                rec.weight = per_edge;
+                rec.persistent = persistent_selected_groups.count(gi) > 0;
+                // Capture online status before prepare_edges() resets selected
+                // edges to Level 0.  Non-persistent groups should contribute
+                // their online-accepted edges only to the local refine stage.
+                rec.online_accepted = (e->Level() == 0);
+                final_selected_loops_.push_back(rec);
             }
         }
         LOG(INFO) << "FINAL_GLOBAL group sub_kf=" << g.submission_kf
@@ -1412,7 +1448,7 @@ void LoopClosing::RunFinalGlobalOptimization() {
     est_lio.reserve(kf_vert_.size());
     for (const auto& v : kf_vert_) est_lio.push_back(v->Estimate());
 
-    const bool choose_lio = cost_lio.first < cost_current.first;
+    const bool choose_lio = final_force_lio_ || cost_lio.first < cost_current.first;
     const auto& chosen = choose_lio ? est_lio : est_current;
     for (size_t i = 0; i < kf_vert_.size(); ++i) {
         auto& v = kf_vert_[i];
@@ -1422,12 +1458,36 @@ void LoopClosing::RunFinalGlobalOptimization() {
     if (loop_cb_) loop_cb_();
     final_global_done_ = true;
     LOG(INFO) << "FINAL_GLOBAL done choose=" << (choose_lio ? "lio" : "current")
+              << " force_lio=" << final_force_lio_
               << " robust_chi2=" << (choose_lio ? cost_lio.first : cost_current.first)
               << " chi2=" << (choose_lio ? cost_lio.second : cost_current.second)
               << " kfs=" << kf_vert_.size() << " loop_edges=" << edge_loops_.size()
               << " groups=" << delayed_submission_groups_.size()
               << " event_weight=" << event_weight
               << " note=all loops re-included; robust reweighting only, no outlier deletion";
+}
+
+void LoopClosing::RunLocalLoopBA() {
+    if (!local_loop_ba_enabled_) return;
+    if (final_selected_loops_.empty()) {
+        LOG(INFO) << "LOCAL_LOOP_BA skipped: no selected final loop records";
+        return;
+    }
+    std::vector<SE3> out_poses;
+    std::vector<int> changed_ids;
+    if (!LocalLoopRefiner::Run(all_keyframes_, final_selected_loops_, local_loop_ba_options_,
+                               &out_poses, &changed_ids)) {
+        LOG(INFO) << "LOCAL_LOOP_BA skipped or unchanged";
+        return;
+    }
+    for (int id : changed_ids) {
+        if (id >= 0 && id < static_cast<int>(all_keyframes_.size()) && id < static_cast<int>(out_poses.size())) {
+            all_keyframes_[id]->SetOptPose(out_poses[id]);
+        }
+    }
+    if (loop_cb_) loop_cb_();
+    LOG(INFO) << "LOCAL_LOOP_BA applied: changed_keyframes=" << changed_ids.size()
+              << "/" << all_keyframes_.size();
 }
 
 }  // namespace lightning

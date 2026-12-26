@@ -219,6 +219,7 @@ bool SlamSystem::SaveMap(const std::string& path) {
     if (lc_) {
         LOG(INFO) << "RunFinalGlobalOptimization before SaveMap";
         lc_->RunFinalGlobalOptimization();
+        lc_->RunLocalLoopBA();
     }
 
     // auto global_map_no_loop = lio_->GetGlobalMap(true);

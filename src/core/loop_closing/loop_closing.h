@@ -11,6 +11,7 @@
 
 #include "core/graph/optimizer.h"
 #include "core/types/edge_se3.h"
+#include "core/loop_closing/local_loop_refiner.h"
 
 #include <deque>
 #include <map>
@@ -62,6 +63,7 @@ class LoopClosing {
     /// Final batch robust optimization over all keyframes + all submitted loops
     /// with event-level weight normalisation (called once before SaveMap).
     void RunFinalGlobalOptimization();
+    void RunLocalLoopBA();  // local point-cloud BA on the forced-loop region (L0113)
 
     /// 如果检测到新地回环并发生了优化，则调用回调
     using LoopClosedCallback = std::function<void()>;
@@ -186,6 +188,10 @@ class LoopClosing {
     double surface_max_median_ = 0.25;
     int surface_min_inliers_ = 50;
     bool final_global_done_ = false;
+    std::vector<LocalLoopConstraint> final_selected_loops_;
+    bool local_loop_ba_enabled_ = false;
+    bool final_force_lio_ = false;  // reproducibility: choose LIO basin for final global
+    LocalLoopRefinerOptions local_loop_ba_options_;
 };
 
 }  // namespace lightning
